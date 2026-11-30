@@ -163,7 +163,7 @@ impl Task for RefreshIptvTask {
         let epg_progress = progress.scaled(50.0, 100.0);
         let client = reqwest::Client::new();
 
-        for (idx, (runtime, _)) in iptv_runtimes
+        for (idx, (runtime, catalogs)) in iptv_runtimes
             .iter()
             .enumerate()
         {
@@ -182,7 +182,32 @@ impl Task for RefreshIptvTask {
                 .config
                 .expose();
 
-            let epg_url = if kind == "iptv-xtream" {
+            // An explicit guide URL wins; an Xtream add-on without one falls
+            // back to the provider's own xmltv.php.
+            let custom_epg_url = config["epg_url"]
+                .as_str()
+                .filter(|s| !s.is_empty());
+            if custom_epg_url.is_none()
+                && let Some(source) = &runtime.catalog
+            {
+                match source
+                    .refresh_catalog_guides(&ctx, catalogs)
+                    .await
+                {
+                    Ok(0) => (),
+                    Ok(count) => {
+                        info!(addon = %addon_id, programs = count, "imported catalog EPG")
+                    }
+                    Err(e) => {
+                        let error =
+                            crate::playback::probe::redact_urls_in(&e.to_string());
+                        warn!(addon = %addon_id, error = %error, "failed to import catalog EPG");
+                    }
+                }
+            }
+            let epg_url = if let Some(url) = custom_epg_url {
+                url.to_string()
+            } else if kind == "iptv-xtream" {
                 let server_url = config["server_url"]
                     .as_str()
                     .unwrap_or("")
@@ -198,13 +223,7 @@ impl Task for RefreshIptvTask {
                 }
                 format!("{server_url}/xmltv.php?username={user}&password={pass}")
             } else {
-                match config["epg_url"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(u) => u.to_string(),
-                    None => continue,
-                }
+                continue;
             };
 
             let source_id = addon_id
@@ -237,5 +256,100 @@ impl Task for RefreshIptvTask {
 
         progress.set(100.0);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::integration_test::{auth_header_with_token, authenticated_server};
+    use http::header::{AUTHORIZATION, HeaderValue};
+    use serde_json::json;
+
+    fn guide(title: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><tv><programme start="20990101120000 +0000" stop="20990101130000 +0000" channel="ch1"><title>{title}</title></programme></tv>"#
+        )
+    }
+
+    /// An Xtream add-on with an EPG URL takes its guide from that URL instead
+    /// of the provider's xmltv.php.
+    #[tokio::test]
+    async fn xtream_addon_uses_its_epg_url() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = guard
+            .0
+            .clone();
+        let provider = httpmock::MockServer::start();
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_categories");
+            then.status(200)
+                .json_body(json!([]));
+        });
+        provider.mock(|when, then| {
+            when.path("/player_api.php")
+                .query_param("action", "get_live_streams");
+            then.status(200)
+                .json_body(json!([
+                    { "name": "Channel 1", "stream_id": 1, "epg_channel_id": "ch1" }
+                ]));
+        });
+        let provider_guide = provider.mock(|when, then| {
+            when.path("/xmltv.php");
+            then.status(200)
+                .body(guide("Provider guide"));
+        });
+        let custom_guide = provider.mock(|when, then| {
+            when.path("/guide.xml");
+            then.status(200)
+                .body(guide("Custom guide"));
+        });
+
+        server
+            .post("/addons")
+            .add_header(
+                AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .json(&json!({
+                "preset": {
+                    "kind": "iptv-xtream",
+                    "config": {
+                        "server_url": provider.base_url(),
+                        "username": "user",
+                        "password": "pass",
+                        "epg_url": provider.url("/guide.xml"),
+                        "enable_new_channels": true,
+                    }
+                },
+                "name": "Xtream",
+                "resources": ["catalog", "stream"],
+            }))
+            .await
+            .assert_status(http::StatusCode::CREATED);
+
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        RefreshIptvTask
+            .run(
+                ctx.clone(),
+                tasks,
+                ProgressReporter::new(Default::default()),
+            )
+            .await
+            .unwrap();
+
+        let titles: Vec<String> =
+            sqlx::query_scalar("SELECT title FROM media WHERE kind = 'tv_program'")
+                .fetch_all(&ctx.db)
+                .await
+                .unwrap();
+        assert_eq!(titles, vec!["Custom guide".to_string()]);
+        custom_guide.assert_hits(1);
+        provider_guide.assert_hits(0);
     }
 }

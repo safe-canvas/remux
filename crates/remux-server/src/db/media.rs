@@ -1185,6 +1185,9 @@ pub struct ExternalIds {
     /// Raw addon-specific ID for content that has no IMDB/TMDB/TVDB equivalent.
     /// Derived from the Stremio `meta.id` when no known provider prefix matches.
     pub custom_stremio_id: Option<String>,
+    /// An EPG programme plays its channel. This is a playback ID, not the
+    /// programme's external identity used for deduplication.
+    pub stremio_live_channel_id: Option<String>,
     /// The addon's own non-standard Stremio type string (e.g. "anime"). The
     /// addon's `/meta/{type}/{id}.json` and `/stream/{type}/{id}.json` routes
     /// require this exact string — losing it causes later lookups to 404.
@@ -1408,6 +1411,11 @@ impl ExternalIds {
         episode: Option<i64>,
         grandparent_ext: Option<&ExternalIds>,
     ) -> Vec<String> {
+        if matches!(kind, MediaKind::TvProgram)
+            && let Some(channel_id) = &self.stremio_live_channel_id
+        {
+            return vec![channel_id.clone()];
+        }
         match kind {
             MediaKind::Movie
             | MediaKind::Series
@@ -1690,6 +1698,12 @@ pub struct MediaFilter {
     pub exclude_ids: Option<Vec<Uuid>>,
     /// Emby `AnyProviderIdEquals` — item must match ANY listed provider ID.
     pub any_provider_ids: Option<api::AnyProviderIds>,
+    /// The requesting user's metadata language when it differs from the
+    /// server default. Title search, name sorting and name-range filters
+    /// use the translated title. Returned rows keep the server language.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub metadata_language: Option<remux_sdks::remux::MetadataLanguage>,
 }
 
 /// Normalise any country string to an ISO 3166-1 alpha-2 code (e.g. "US").
@@ -1856,6 +1870,11 @@ pub struct Media {
     /// this is `Arc` rather than `Box`.
     #[sqlx(skip)]
     pub grandparent: Option<Arc<Media>>,
+    /// Provider text in other users' languages, written to
+    /// `media_translations` by [`Media::upsert`].
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub translations: Vec<super::TranslatedText>,
 
     // stream
     #[sqlx(json(nullable))]
@@ -3282,7 +3301,8 @@ impl Media {
                         .push_bind(img.height);
                 });
                 qb.push(
-                    " ON CONFLICT (media_id, image_type, image_index) DO UPDATE SET \
+                    " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
+                     DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
                        width = excluded.width, height = excluded.height \
                      WHERE media_images.path LIKE 'http%' \
@@ -3322,6 +3342,19 @@ impl Media {
             .collect();
         if let Err(e) = Self::sync_trailer_rows(db, &owners).await {
             warn!(error = %e, "failed to sync trailer rows");
+        }
+        let translations: Vec<(Uuid, super::TranslatedText)> = items
+            .iter()
+            .flat_map(|m| {
+                m.translations
+                    .iter()
+                    .map(|t| (m.id, t.clone()))
+            })
+            .collect();
+        if let Err(e) =
+            super::MediaTranslation::upsert_provider(db, &translations).await
+        {
+            warn!(error = %e, "failed to save media translations");
         }
 
         Ok(())
@@ -4527,6 +4560,18 @@ impl Media {
         db: &SqlitePool,
         filter: &MediaFilter,
     ) -> Result<FilterResult<Media>> {
+        // Title the requesting user sees: their translation, else the
+        // server-language title.
+        let display_title = |alias: &str| -> String {
+            match &filter.metadata_language {
+                Some(lang) => super::display_title_sql(alias, lang),
+                None if alias == "media" => "title".to_string(),
+                None => format!("{alias}.title"),
+            }
+        };
+        let title_sql = display_title("media");
+        let g_title = display_title("g");
+        let p_title = display_title("p");
         let is_manual_collection = filter
             .parent
             .as_ref()
@@ -5159,25 +5204,47 @@ impl Media {
             if let Some(s) = &filter.name_starts_with {
                 // LIKE is case-insensitive for ASCII in SQLite; no UPPER() needed.
                 // A COLLATE NOCASE index on title can satisfy this as a prefix scan.
-                qb.push(" AND title LIKE ")
+                qb.push(format!(" AND {title_sql} LIKE "))
                     .push_bind(format!("{}%", s));
             }
 
             if let Some(s) = &filter.name_starts_with_or_greater {
-                qb.push(" AND title >= ")
+                qb.push(format!(" AND {title_sql} >= "))
                     .push_bind(s.clone())
                     .push(" COLLATE NOCASE");
             }
 
             if let Some(s) = &filter.name_less_than {
-                qb.push(" AND title < ")
+                qb.push(format!(" AND {title_sql} < "))
                     .push_bind(s.clone())
                     .push(" COLLATE NOCASE");
             }
 
             if let Some(s) = &filter.title_contains {
-                qb.push(" AND title LIKE ")
-                    .push_bind(format!("%{}%", s));
+                let pattern = format!("%{}%", s);
+                match &filter.metadata_language {
+                    None => {
+                        qb.push(" AND title LIKE ")
+                            .push_bind(pattern);
+                    }
+                    Some(lang) => {
+                        // Match the reader's language and the server-language title.
+                        qb.push(" AND (title LIKE ")
+                            .push_bind(pattern.clone())
+                            .push(
+                                " OR media.id IN (SELECT media_id FROM media_translations \
+                                 WHERE language IN (",
+                            )
+                            .push(super::language_list_sql(lang))
+                            .push(")");
+                        if let Some(kind) = &filter.kind {
+                            qb.push_in("kind", kind);
+                        }
+                        qb.push(" AND title LIKE ")
+                            .push_bind(pattern)
+                            .push("))");
+                    }
+                }
             }
 
             if let Some(ids) = &filter.any_provider_ids {
@@ -5483,7 +5550,7 @@ impl Media {
                         .map(|u| format!("X'{}'", u.simple()));
                     let col = match sort {
                         api::ItemSortBy::SortName | api::ItemSortBy::Name => {
-                            format!("title COLLATE NOCASE {}", dir)
+                            format!("{title_sql} COLLATE NOCASE {}", dir)
                         }
                         api::ItemSortBy::DateCreated => {
                             format!("{DATE_CREATED_ORDER_EXPR} {}", dir)
@@ -5533,10 +5600,10 @@ impl Media {
                             // albums, own title for artist rows.
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'album' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -5545,10 +5612,10 @@ impl Media {
                             // albums, grandparent for tracks).
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'album' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -5556,8 +5623,8 @@ impl Media {
                             // Album title: parent row for tracks, own title for albums.
                             format!(
                                 "CASE WHEN kind = 'track' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -5566,10 +5633,10 @@ impl Media {
                             // for seasons, own title for everything else.
                             format!(
                                 "CASE WHEN kind = 'episode' THEN \
-                                   COALESCE((SELECT g.title FROM media g WHERE g.id = media.grandparent_id), '') \
+                                   COALESCE((SELECT {g_title} FROM media g WHERE g.id = media.grandparent_id), '') \
                                  WHEN kind = 'season' THEN \
-                                   COALESCE((SELECT p.title FROM media p WHERE p.id = media.parent_id), '') \
-                                 ELSE COALESCE(title, '') END COLLATE NOCASE {}",
+                                   COALESCE((SELECT {p_title} FROM media p WHERE p.id = media.parent_id), '') \
+                                 ELSE COALESCE({title_sql}, '') END COLLATE NOCASE {}",
                                 dir
                             )
                         }
@@ -5606,7 +5673,7 @@ impl Media {
                                 // completion time is still meaningful for ranking.
                                 format!("COALESCE(dp.last_played_at, dp.played_at) {}", dir)
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::PlayCount => {
@@ -5617,7 +5684,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsPlayed => {
@@ -5630,7 +5697,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsUnplayed => {
@@ -5643,7 +5710,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::IsFavoriteOrLiked => {
@@ -5654,7 +5721,7 @@ impl Media {
                                     dir
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         api::ItemSortBy::DateWatchlisted => {
@@ -5670,10 +5737,10 @@ impl Media {
                         }
                         api::ItemSortBy::Random => "RANDOM()".to_string(),
                         api::ItemSortBy::ChannelOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, title COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, channel_number, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::DisplayOrder => {
-                            format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, title COLLATE NOCASE")
+                            format!("(sort_order IS NULL), COALESCE(sort_order, 999999) {dir}, {title_sql} COLLATE NOCASE")
                         }
                         api::ItemSortBy::CatalogOrder => {
                             let catalog_ids: Vec<String> = filter
@@ -5700,7 +5767,7 @@ impl Media {
                                      AND mr.left_media_id IN ({in_clause})), 999999) ASC"
                                 )
                             } else {
-                                format!("title COLLATE NOCASE {dir}")
+                                format!("{title_sql} COLLATE NOCASE {dir}")
                             }
                         }
                         api::ItemSortBy::PopularityAllTime => {
@@ -5759,11 +5826,11 @@ impl Media {
                             if is_manual_collection {
                                 format!("mr.weight {}", dir)
                             } else {
-                                format!("title COLLATE NOCASE {}", dir)
+                                format!("{title_sql} COLLATE NOCASE {}", dir)
                             }
                         }
                         // Default fallback
-                        _ => format!("title COLLATE NOCASE {}", dir),
+                        _ => format!("{title_sql} COLLATE NOCASE {}", dir),
                     };
                     col
                 })
@@ -5792,7 +5859,7 @@ impl Media {
             );
         } else if is_channel_query {
             records_qb.push(
-                " ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), title COLLATE NOCASE",
+                format!(" ORDER BY (sort_order IS NULL), COALESCE(sort_order, channel_number, 999999), {title_sql} COLLATE NOCASE"),
             );
         } else if filter
             .title_contains
@@ -5802,7 +5869,9 @@ impl Media {
             // useful than titles that only contain the term later. Keep person rows
             // at the end because they are secondary search results in Jellyfin.
             records_qb
-                .push(" ORDER BY CASE WHEN LOWER(kind) = 'person' THEN 2 WHEN title LIKE ")
+                .push(format!(
+                    " ORDER BY CASE WHEN LOWER(kind) = 'person' THEN 2 WHEN {title_sql} LIKE "
+                ))
                 .push_bind(format!(
                     "{}%",
                     filter
@@ -5810,14 +5879,14 @@ impl Media {
                         .as_deref()
                         .unwrap_or_default()
                 ))
-                .push(" THEN 0 ELSE 1 END, title COLLATE NOCASE ASC");
+                .push(format!(" THEN 0 ELSE 1 END, {title_sql} COLLATE NOCASE ASC"));
         } else {
             // Universal fallback: sort by index numbers so episodes/seasons/tracks
             // always come back in natural order when the client sends no SortBy.
             // Indexed content (episodes, seasons, tracks) has idx set; non-indexed
             // content (movies, series) gets COALESCE to 9999 and falls back to title.
             records_qb.push(
-                " ORDER BY COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC, title COLLATE NOCASE ASC",
+                format!(" ORDER BY COALESCE(parent_idx, 9999) ASC, COALESCE(idx, 9999) ASC, {title_sql} COLLATE NOCASE ASC"),
             );
         }
 
@@ -7033,18 +7102,45 @@ impl Media {
             Vec::new()
         };
 
-        // Resolve genre names → IDs
+        let metadata_language = user
+            .and_then(|u| {
+                u.configuration
+                    .as_ref()
+            })
+            .and_then(|c| {
+                c.0.metadata_language_override(server_config.and_then(|s| {
+                    s.preferred_metadata_language
+                        .as_deref()
+                }))
+            });
+
+        // Resolve genre names → IDs. A translated reader also sends the
+        // genre names they were shown.
         let genre_ids_from_names: Option<Vec<Uuid>> =
             if let Some(names) = &filter.genres {
                 if names.is_empty() {
                     None
                 } else {
                     let mut qb = sqlx::QueryBuilder::new(
-                        "SELECT id FROM media WHERE kind = 'genre' AND title IN (",
+                        "SELECT id FROM media WHERE kind = 'genre' AND (title IN (",
                     );
                     let mut sep = qb.separated(", ");
                     for n in names {
                         sep.push_bind(n);
+                    }
+                    qb.push(")");
+                    if let Some(lang) = &metadata_language {
+                        qb.push(
+                            " OR id IN (SELECT media_id FROM media_translations \
+                             WHERE language IN (",
+                        );
+                        qb.push(super::language_list_sql(lang));
+                        qb.push(") AND title IN (");
+                        let mut sep = qb.separated(", ");
+                        for n in names {
+                            sep.push_bind(n);
+                        }
+                        qb.push(")");
                     }
                     qb.push(")");
                     let rows = qb
@@ -7368,6 +7464,7 @@ impl Media {
                         .include_childless
                         .unwrap_or(false),
                 any_provider_ids: filter.any_provider_ids(),
+                metadata_language,
                 ..Default::default()
             },
         )
@@ -7495,7 +7592,7 @@ impl Media {
         recursive: bool,
         release_threshold: Option<chrono::NaiveDateTime>,
     ) -> Result<super::UserMediaState> {
-        let now = Local::now().naive_local();
+        let now = Utc::now().naive_utc();
         let state = self
             .apply_played(db, user, now)
             .await?;
@@ -8656,13 +8753,24 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
     // A dated `tv` listing is a scheduled, single-program virtual channel.
     // Keep the channel playable in its catalog and add a guide program below
     // it. Prefer the runtime when the addon supplies one; otherwise use a
-    // conservative 24-hour placeholder. Items absent from the next refresh
+    // conservative 24-hour placeholder. Addons without `released` may put
+    // the start time in `releaseInfo`, or mark a listing `"LIVE"` (on air
+    // now); both get a 4-hour placeholder. Items absent from the next refresh
     // are pruned.
     if media.kind == MediaKind::TvChannel {
-        if let Some(start) = meta
-            .released
-            .map(|released| released.naive_utc())
-        {
+        let schedule = match (meta.released, &meta.release_info) {
+            (Some(released), _) => {
+                Some((released.naive_utc(), chrono::Duration::hours(24)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::StartsAt(start))) => {
+                Some((start.naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, Some(sdks::stremio::ReleaseInfo::Live)) => {
+                Some((chrono::Utc::now().naive_utc(), chrono::Duration::hours(4)))
+            }
+            (None, _) => None,
+        };
+        if let Some((start, placeholder)) = schedule {
             let mut program = media.clone();
             program.id =
                 crate::common::stable_media_uuid(&MediaKind::TvProgram, &meta.id);
@@ -8673,7 +8781,7 @@ pub fn stremio_meta_to_medias(meta: sdks::stremio::Meta) -> Result<Vec<Media>> {
                 .runtime
                 .filter(|seconds| *seconds > 0)
                 .map(chrono::Duration::seconds)
-                .unwrap_or_else(|| chrono::Duration::hours(24));
+                .unwrap_or(placeholder);
             program.live_end = Some(start + duration);
             return Ok(vec![media, program]);
         }
@@ -11460,6 +11568,83 @@ mod tests {
                     .unwrap()
                     + chrono::Duration::minutes(90)
             )
+        );
+    }
+
+    #[test]
+    fn live_stremio_listing_without_a_date_is_on_air_for_four_hours() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:au-fox-sports-506-hd",
+                "type": "sport",
+                "name": "AU : FOX SPORTS 506 HD",
+                "releaseInfo": "LIVE"
+            }"#,
+        )
+        .unwrap();
+
+        let before = chrono::Utc::now().naive_utc();
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let after = chrono::Utc::now().naive_utc();
+        let channel = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvChannel)
+            .unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+
+        assert_eq!(program.parent_id, Some(channel.id));
+        let start = program
+            .live_start
+            .unwrap();
+        assert!(before <= start && start <= after);
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn stremio_listing_with_a_start_time_in_release_info_is_scheduled() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "streamed:football-everton-liverpool-20786",
+                "type": "sport",
+                "name": "Everton vs Liverpool",
+                "releaseInfo": "29 Nov 2026 · 17:30 UTC"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        let program = items
+            .iter()
+            .find(|item| item.kind == MediaKind::TvProgram)
+            .unwrap();
+        let start = chrono::NaiveDate::from_ymd_opt(2026, 11, 29)
+            .unwrap()
+            .and_hms_opt(17, 30, 0)
+            .unwrap();
+        assert_eq!(program.live_start, Some(start));
+        assert_eq!(program.live_end, Some(start + chrono::Duration::hours(4)));
+    }
+
+    #[test]
+    fn undated_stremio_listing_that_is_not_live_has_no_program() {
+        let meta: sdks::stremio::Meta = serde_json::from_str(
+            r#"{
+                "id": "leaf:some-channel",
+                "type": "sport",
+                "name": "Some Channel",
+                "releaseInfo": "Coming soon"
+            }"#,
+        )
+        .unwrap();
+
+        let items = stremio_meta_to_medias(meta).unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|item| item.kind != MediaKind::TvProgram)
         );
     }
 
@@ -14747,8 +14932,12 @@ mod tests {
         Media::preload_parents(&db, &mut records).await;
 
         let series_tag = |m: &Media| {
-            crate::api::models::db_media_to_item(m.clone(), true)
-                .series_primary_image_tag
+            crate::api::models::db_media_to_item(
+                m.clone(),
+                true,
+                &crate::db::Translations::none(),
+            )
+            .series_primary_image_tag
         };
         let expected = series_tag(&records[0]);
         assert!(expected.is_some(), "season 1 has no series poster tag");
@@ -14756,8 +14945,11 @@ mod tests {
             assert_eq!(series_tag(m), expected, "{:?} {:?}", m.kind, m.idx);
         }
         // Season 2 has no poster of its own: clients show the series poster.
-        let season2_dto =
-            crate::api::models::db_media_to_item(records[1].clone(), true);
+        let season2_dto = crate::api::models::db_media_to_item(
+            records[1].clone(),
+            true,
+            &crate::db::Translations::none(),
+        );
         assert!(
             season2_dto
                 .image_tags
