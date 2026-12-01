@@ -748,10 +748,7 @@ async fn items_playbackinfo_inner(
             && effective_stream
                 .stream_info
                 .as_ref()
-                .and_then(|si| {
-                    si.descriptor
-                        .client_reachable_url()
-                })
+                .and_then(|si| si.client_reachable_url())
                 .is_none()
         {
             transcode_reasons.insert(api::TranscodeReason::ContainerNotSupported(
@@ -1527,7 +1524,9 @@ async fn videos_stream_inner(
         );
         return Ok(no_streams_response().into_response());
     };
-    let descriptor = si.descriptor;
+    let descriptor = si
+        .descriptor
+        .clone();
     let encoding_opts = crate::db::Settings::get_encoding_config(
         &state
             .ctx
@@ -1636,12 +1635,12 @@ async fn videos_stream_inner(
         // it itself (`ProbeOrigin::Passthrough`), or when it probed as HLS and
         // the client can reach it, whatever its URL says. Proxied, its
         // relative variant and segment URLs would resolve against our own URL.
-        if let Some(url) = descriptor
+        if let Some(url) = si
             .passthrough_hls_url()
             .or_else(|| {
                 media
                     .probes_as_hls()
-                    .then(|| descriptor.client_reachable_url())
+                    .then(|| si.client_reachable_url())
                     .flatten()
             })
             && db::Media::get_by_id(
@@ -1673,6 +1672,7 @@ async fn videos_stream_inner(
                 })
                 .unwrap_or(true);
             if !host_is_internal
+                && !si.not_web_ready
                 && state
                     .ctx
                     .addons
@@ -1851,13 +1851,14 @@ async fn videos_stream_inner(
         max_height: q
             .max_height
             .map(|v| v as u32),
-        video_bitrate: source_video_stream
-            .and_then(|s| s.bit_rate)
-            .map(|b| {
-                let source = b as u32;
-                q.video_bit_rate
-                    .map_or(source, |v| source.min(v as u32))
-            }),
+        video_bitrate: Some(crate::playback::engine::effective_video_bitrate(
+            media
+                .probe_data
+                .as_ref()
+                .and_then(|p| p.video_bitrate()),
+            q.video_bit_rate,
+            q.max_streaming_bitrate,
+        )),
         audio_bitrate: q
             .audio_bit_rate
             .map(|v| v as u32),
@@ -4001,8 +4002,8 @@ mod tests {
         let info = playback_info(&first).await;
         assert_eq!(
             info["MediaSources"][0]["DefaultAudioStreamIndex"],
-            json!(null),
-            "nothing remembered and no preference: no default"
+            json!(1),
+            "nothing remembered and no preference: the first audio track"
         );
         let psid = info["PlaySessionId"]
             .as_str()
@@ -5274,9 +5275,9 @@ mod tests {
 
     /// `AudioLanguagePreference` set to a language not present in the source
     /// → nothing matches and no stream is flagged default, so
-    /// `DefaultAudioStreamIndex` is null.
+    /// `DefaultAudioStreamIndex` is the first audio track, as in Jellyfin.
     #[tokio::test]
-    async fn test_audio_language_preference_no_match_leaves_unset() {
+    async fn test_audio_language_preference_no_match_falls_back_to_first_audio() {
         let (server, guard, token) = authenticated_server().await;
         let auth = auth_header_with_token(&token);
         let media = insert_multilang_source(&guard.0).await;
@@ -5315,9 +5316,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With no German track present and no stream flagged default, DefaultAudioStreamIndex should be null"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With no German track present and no stream flagged default, the first audio track is the default"
         );
     }
 
@@ -5788,9 +5790,10 @@ mod tests {
 
         resp.assert_status_ok();
         let body: serde_json::Value = resp.json();
-        assert!(
-            body["MediaSources"][0]["DefaultAudioStreamIndex"].is_null(),
-            "With RememberAudioSelections=false, audio track switch must not be recalled and nothing is flagged default"
+        assert_eq!(
+            body["MediaSources"][0]["DefaultAudioStreamIndex"].as_i64(),
+            Some(1),
+            "With RememberAudioSelections=false, the switch to track 2 is not recalled: the first audio track is the default"
         );
     }
 

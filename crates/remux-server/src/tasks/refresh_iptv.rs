@@ -14,6 +14,11 @@ use super::{
 };
 use crate::{AppContext, db};
 
+/// Shared by every guide download. Guides can be large, so like the
+/// `Client::new()` this replaces it sets no overall request timeout.
+static EPG_CLIENT: std::sync::LazyLock<reqwest::Client> =
+    std::sync::LazyLock::new(reqwest::Client::new);
+
 pub struct RefreshIptvTask;
 
 #[async_trait]
@@ -161,7 +166,7 @@ impl Task for RefreshIptvTask {
         }
 
         let epg_progress = progress.scaled(50.0, 100.0);
-        let client = reqwest::Client::new();
+        let client = &*EPG_CLIENT;
 
         for (idx, (runtime, catalogs)) in iptv_runtimes
             .iter()
@@ -229,8 +234,8 @@ impl Task for RefreshIptvTask {
             let source_id = addon_id
                 .simple()
                 .to_string();
-            let channel_refs: Vec<(Uuid, Option<String>)> = sqlx::query_as(
-                "SELECT id, tvg_id FROM media \
+            let channel_refs: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
+                "SELECT id, tvg_id, title FROM media \
                  WHERE kind = 'tv_channel' \
                    AND json_extract(external_ids, '$.iptv_source_id') = ? \
                    AND enabled = TRUE",
@@ -246,7 +251,7 @@ impl Task for RefreshIptvTask {
             }
 
             debug!(addon = %addon_id, channels = channel_refs.len(), url = %crate::playback::probe::redact_url(&epg_url), "fetching EPG");
-            match crate::iptv::stream_import_epg(&client, &epg_url, &channel_refs, &ctx)
+            match crate::iptv::stream_import_epg(client, &epg_url, &channel_refs, &ctx)
                 .await
             {
                 Ok(count) => info!(addon = %addon_id, programs = count, "imported EPG"),
