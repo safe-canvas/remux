@@ -5,9 +5,9 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use super::{
-    ProgressReporter, Task, TaskCategory, TaskService,
+    LibraryChange, ProgressReporter, Task, TaskCategory, TaskService,
     catalog_import_shared::{
-        import_catalog_items, prune_orphaned_playlists,
+        CatalogImport, import_catalog_items, prune_orphaned_playlists,
         remove_stale_catalog_memberships,
     },
 };
@@ -136,14 +136,16 @@ async fn plan_catalogs(ctx: &AppContext, scope: CatalogScope) -> CatalogPlan {
 
 /// Imports every catalog in `plan`, then removes orphaned playlists and stale
 /// memberships within the plan's domain. Returns the real number of items
-/// imported, for the caller to use as the base offset of the next phase.
+/// imported, for the caller to use as the base offset of the next phase, and
+/// whether anything in the library changed.
 async fn import_catalogs(
     ctx: &AppContext,
     plan: &CatalogPlan,
     item_progress: &ItemProgress,
     catalog_base: usize,
-) -> Result<usize> {
+) -> Result<(usize, LibraryChange)> {
     let mut valid_collection_ids: HashSet<Uuid> = HashSet::new();
+    let mut change = LibraryChange::Unchanged;
 
     // `max` is each catalog's configured cap, not its real size — a
     // catalog that returns far fewer items (or nothing, on a skip/error)
@@ -188,7 +190,11 @@ async fn import_catalogs(
             }
         };
 
-        let (counts, new_counts) = import_catalog_items(
+        let CatalogImport {
+            counts,
+            new_counts,
+            change: catalog_change,
+        } = import_catalog_items(
             ctx,
             cat_info,
             full_id,
@@ -205,25 +211,26 @@ async fn import_catalogs(
             .sum();
         item_progress.adjust_total(real as i64 - *max as i64);
         cumulative += real;
+        change |= catalog_change;
 
         info!(catalog = %full_id, total = ?counts, new = ?new_counts, "catalog import complete");
     }
 
     // Must run before remove_stale_catalog_memberships below.
-    prune_orphaned_playlists(
+    change |= prune_orphaned_playlists(
         &ctx.db,
         &valid_collection_ids,
         &plan.domain_collection_ids,
     )
     .await;
-    remove_stale_catalog_memberships(
+    change |= remove_stale_catalog_memberships(
         &ctx.db,
         &valid_collection_ids,
         &plan.domain_collection_ids,
     )
     .await;
 
-    Ok(cumulative)
+    Ok((cumulative, change))
 }
 
 /// Settings key holding the last UTC day whose TMDB changes were processed
@@ -523,14 +530,15 @@ fn split_changed(
 /// Runs the metadata refresh pass over `db::Media::get_refreshable`.
 /// `refreshable_estimate` is the count taken before the earlier phases ran; it
 /// is corrected against the real count here. Titles in `changed` are
-/// refreshed in full, since TMDB says their data is different now.
+/// refreshed in full, since TMDB says their data is different now. Any
+/// refreshed item counts as a library change.
 async fn refresh_metadata(
     ctx: &AppContext,
     item_progress: &ItemProgress,
     meta_base: usize,
     refreshable_estimate: usize,
     changed: Option<&db::TmdbChanges>,
-) -> Result<()> {
+) -> Result<LibraryChange> {
     const CHUNK_SIZE: u32 = 100;
     let mut total: Option<u32> = None;
     let mut processed = 0u32;
@@ -596,8 +604,13 @@ async fn refresh_metadata(
         mp.set(100.0);
     }
     info!(elapsed = ?meta_start.elapsed(), processed, "metadata refresh pass complete");
-    Ok(())
+    Ok((processed > 0).into())
 }
+
+/// Held from planning a metadata pass to saving its TMDB changes marker, so
+/// `RefreshLibrary` and `RefreshMetadata` never read the same day's change
+/// lists twice by running at once.
+static METADATA_PASS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub struct RefreshLibraryTask;
 
@@ -634,7 +647,7 @@ impl Task for RefreshLibraryTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         reload_addon_manifests(&ctx).await?;
         let plan = plan_catalogs(&ctx, CatalogScope::All).await;
 
@@ -652,6 +665,9 @@ impl Task for RefreshLibraryTask {
             .addons
             .estimate_index_items(&ctx)
             .await;
+        let _pass = METADATA_PASS
+            .lock()
+            .await;
         let tmdb_plan = plan_tmdb_changes(&ctx, chrono::Utc::now()).await;
         let changed = tmdb_plan
             .changes
@@ -663,16 +679,16 @@ impl Task for RefreshLibraryTask {
             (index_estimate + plan.total_items + refreshable_estimate).max(1);
         let item_progress = ItemProgress::new(progress, grand_total);
 
-        let index_actual = ctx
+        let (index_actual, index_change) = ctx
             .addons
             .refresh_indexes(&ctx, &item_progress, 0)
             .await?;
-        let imported =
+        let (imported, catalog_change) =
             import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
 
         // `imported`, not `plan.total_items`, holds the real post-correction
         // count now that each catalog's estimate has been reconciled.
-        refresh_metadata(
+        let meta_change = refresh_metadata(
             &ctx,
             &item_progress,
             index_actual + imported,
@@ -686,7 +702,7 @@ impl Task for RefreshLibraryTask {
         // reflects any newly imported items on the next request.
         invalidate_collection_images(&ctx).await;
 
-        Ok(())
+        Ok(index_change | catalog_change | meta_change)
     }
 }
 
@@ -723,7 +739,7 @@ impl Task for RefreshCatalogsTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         reload_addon_manifests(&ctx).await?;
         let plan = plan_catalogs(&ctx, CatalogScope::All).await;
         let item_progress = ItemProgress::new(
@@ -731,9 +747,9 @@ impl Task for RefreshCatalogsTask {
             plan.total_items
                 .max(1),
         );
-        import_catalogs(&ctx, &plan, &item_progress, 0).await?;
+        let (_, change) = import_catalogs(&ctx, &plan, &item_progress, 0).await?;
         invalidate_collection_images(&ctx).await;
-        Ok(())
+        Ok(change)
     }
 }
 
@@ -768,7 +784,7 @@ impl Task for RefreshIndexesTask {
         ctx: AppContext,
         _tasks: Arc<TaskService>,
         progress: ProgressReporter,
-    ) -> Result<()> {
+    ) -> Result<LibraryChange> {
         let plan = plan_catalogs(&ctx, CatalogScope::IndexedAddons).await;
         let index_estimate = ctx
             .addons
@@ -776,13 +792,67 @@ impl Task for RefreshIndexesTask {
             .await;
         let item_progress =
             ItemProgress::new(progress, (index_estimate + plan.total_items).max(1));
-        let index_actual = ctx
+        let (index_actual, index_change) = ctx
             .addons
             .refresh_indexes(&ctx, &item_progress, 0)
             .await?;
-        import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
+        let (_, catalog_change) =
+            import_catalogs(&ctx, &plan, &item_progress, index_actual).await?;
         invalidate_collection_images(&ctx).await;
-        Ok(())
+        Ok(index_change | catalog_change)
+    }
+}
+
+/// Phase 3 of `RefreshLibrary` on its own: the metadata pass (the titles
+/// the age rules pick plus the ones TMDB lists as changed), without scanning
+/// file indexes or importing catalogs. It shares the TMDB changes marker
+/// with `RefreshLibrary`, so each day's change lists are read once by
+/// whichever of the two runs first.
+pub struct RefreshMetadataTask;
+
+#[async_trait]
+impl Task for RefreshMetadataTask {
+    fn key(&self) -> &str {
+        "RefreshMetadata"
+    }
+    fn name(&self) -> &str {
+        "Refresh Metadata"
+    }
+    fn description(&self) -> &str {
+        "Refreshes the metadata of outdated titles and of titles TMDB lists as changed, without scanning file indexes or importing catalogs."
+    }
+    fn short_description(&self) -> &str {
+        "Updates outdated and changed titles' metadata"
+    }
+    fn category(&self) -> TaskCategory {
+        TaskCategory::Library
+    }
+
+    async fn run(
+        &self,
+        ctx: AppContext,
+        _tasks: Arc<TaskService>,
+        progress: ProgressReporter,
+    ) -> Result<LibraryChange> {
+        reload_addon_manifests(&ctx).await?;
+        let _pass = METADATA_PASS
+            .lock()
+            .await;
+        let tmdb_plan = plan_tmdb_changes(&ctx, chrono::Utc::now()).await;
+        let changed = tmdb_plan
+            .changes
+            .as_ref();
+        let (_, count) =
+            db::Media::get_refreshable(&ctx.db, 0, None, true, changed).await?;
+        let estimate = count.unwrap_or(0) as usize;
+        let item_progress = ItemProgress::new(progress, estimate.max(1));
+        let change =
+            refresh_metadata(&ctx, &item_progress, 0, estimate, changed).await?;
+        finish_tmdb_changes(&ctx, &tmdb_plan).await?;
+        if change.is_changed() {
+            invalidate_collection_images(&ctx).await;
+        }
+        Ok(change)
     }
 }
 
@@ -797,6 +867,9 @@ mod tests {
         crate::integration_test::new_test_server_with_config(crate::Config {
             database_url: Some("sqlite::memory:".into()),
             torrent_http_port: None,
+            // The default peer port range is shared by every test process
+            // and server, so parallel tests clash on it.
+            torrent_peer_port: None,
             disable_dht: true,
             tmdb_base_url: mock.base_url(),
             // The startup library refresh would run its own TMDB changes pass
@@ -1211,6 +1284,136 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(plan.through, Some(yesterday(now)));
+        assert_eq!(movies.hits(), 1);
+    }
+
+    /// Runs `RefreshMetadata` to completion.
+    async fn run_refresh_metadata(ctx: &AppContext) -> LibraryChange {
+        let tasks = Arc::new(
+            TaskService::new(ctx.clone())
+                .await
+                .unwrap(),
+        );
+        let progress =
+            ProgressReporter::new(Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        RefreshMetadataTask
+            .run(ctx.clone(), tasks, progress)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn refresh_metadata_task_runs_the_tmdb_changes_pass() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
+        let tv = changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        tmdb.mock(|when, then| {
+            when.path("/movie/42");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 42,
+                    "title": "movie 42, retitled",
+                    "adult": false,
+                    "original_language": "en",
+                }));
+        });
+        let id = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        run_refresh_metadata(ctx).await;
+
+        assert_eq!(movies.hits(), 1);
+        assert_eq!(tv.hits(), 1);
+        assert_eq!(through(ctx).await, Some(yesterday(now).to_string()));
+        let movie = db::Media::get_by_ids(&ctx.db, &[id])
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(movie.title, "movie 42, retitled");
+    }
+
+    /// A title imported before TMDB had art for it gets the poster and
+    /// backdrop once TMDB lists it as changed.
+    #[tokio::test]
+    async fn refresh_metadata_task_stores_art_tmdb_added_later() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        changes_page(&tmdb, "/movie/changes", 1, 1, &[42]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        tmdb.mock(|when, then| {
+            when.path("/movie/42");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "id": 42,
+                    "title": "movie 42",
+                    "adult": false,
+                    "original_language": "en",
+                    "poster_path": "/poster42.jpg",
+                    "backdrop_path": "/backdrop42.jpg",
+                }));
+        });
+        let id = save_movie(ctx, 42, 3).await;
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+        let before = db::MediaImage::get_for_media(&ctx.db, &id)
+            .await
+            .unwrap();
+        assert!(
+            before
+                .primary
+                .is_empty()
+                && before
+                    .backdrop
+                    .is_empty()
+        );
+
+        run_refresh_metadata(ctx).await;
+
+        let images = db::MediaImage::get_for_media(&ctx.db, &id)
+            .await
+            .unwrap();
+        let paths = |images: &[db::MediaImage]| -> Vec<String> {
+            images
+                .iter()
+                .map(|i| {
+                    i.path
+                        .clone()
+                })
+                .collect()
+        };
+        assert!(
+            paths(&images.primary)
+                .iter()
+                .any(|p| p.ends_with("/poster42.jpg")),
+            "{:?}",
+            paths(&images.primary)
+        );
+        assert!(
+            paths(&images.backdrop)
+                .iter()
+                .any(|p| p.ends_with("/backdrop42.jpg")),
+            "{:?}",
+            paths(&images.backdrop)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_metadata_task_reads_each_day_once() {
+        let now = chrono::Utc::now();
+        let tmdb = httpmock::MockServer::start_async().await;
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        let movies = changes_page(&tmdb, "/movie/changes", 1, 1, &[]);
+        changes_page(&tmdb, "/tv/changes", 1, 1, &[]);
+        set_through(ctx, yesterday(now) - chrono::Duration::days(1)).await;
+
+        run_refresh_metadata(ctx).await;
+        run_refresh_metadata(ctx).await;
+
         assert_eq!(movies.hits(), 1);
     }
 
