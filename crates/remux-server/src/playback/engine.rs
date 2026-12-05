@@ -627,9 +627,10 @@ pub struct TranscodeParams {
     /// HEVC sample-entry tag (`hvc1`/`hev1`) resolved from the client's
     /// DeviceProfile; see `DeviceProfileExt::hevc_copy_tag`.
     pub hevc_copy_tag: Option<String>,
-    /// Copied HEVC goes into MPEG-TS segments instead of fMP4; see
-    /// `SegmentContainer::for_codecs`.
-    pub hevc_in_ts: bool,
+    /// The segment container chosen from the client's profile, or `None`
+    /// for the HEVC rule of `SegmentContainer::for_codecs`; see
+    /// `TranscodeSession::segment_container`.
+    pub segment_container: Option<SegmentContainer>,
     /// Frame rate of the source video, used to size the GOP of encoders that
     /// ignore forced keyframes; see `hls_keyframe_args`.
     pub source_frame_rate: Option<f32>,
@@ -684,7 +685,7 @@ impl Default for TranscodeParams {
             source_video_codec: None,
             source_audio_codec: None,
             hevc_copy_tag: None,
-            hevc_in_ts: false,
+            segment_container: None,
             source_frame_rate: None,
             accelerator: Box::new(NoAccel),
             source_video_range_type: None,
@@ -1010,15 +1011,32 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let video_encoder = VideoEncoder::for_target(&params.video_codec, accel);
     // fMP4 (fragmented MP4) is required for HEVC on iOS Safari per Apple's HLS
     // authoring specification.  MPEG-TS cannot carry HEVC correctly in HLS.
-    // Shared with TranscodeSession so segment paths and playlists agree.
-    let segment_container = SegmentContainer::for_codecs(
-        video_encoder.is_copy(),
-        params
+    // Other output goes in fMP4 when the client's profile prefers it. Shared
+    // with TranscodeSession so segment paths and playlists agree.
+    let segment_container = params
+        .segment_container
+        .unwrap_or_else(|| {
+            SegmentContainer::for_codecs(
+                video_encoder.is_copy(),
+                params
+                    .source_video_codec
+                    .as_deref(),
+                false,
+            )
+        });
+    let use_fmp4 = segment_container == SegmentContainer::Fmp4;
+    // The HEVC sample-entry tag and Dolby Vision handling below only apply to
+    // an HEVC copy into fMP4.
+    let is_hevc_copy = use_fmp4
+        && video_encoder.is_copy()
+        && params
             .source_video_codec
-            .as_deref(),
-        params.hevc_in_ts,
-    );
-    let is_hevc_copy = segment_container == SegmentContainer::Fmp4;
+            .as_deref()
+            .and_then(|s| {
+                s.parse::<VideoCodec>()
+                    .ok()
+            })
+            .is_some_and(|c| c.is_hevc());
 
     let ffmpeg_audio_codec = match params.audio_codec {
         CodecTarget::Copy => {
@@ -1349,7 +1367,7 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
     let playlist = params
         .output_dir
         .join("main.m3u8");
-    let seg_ext = if is_hevc_copy { "m4s" } else { "ts" };
+    let seg_ext = if use_fmp4 { "m4s" } else { "ts" };
     let segment = params
         .output_dir
         .join(format!("segment_%05d.{}", seg_ext));
@@ -1397,8 +1415,9 @@ pub(crate) fn build_hls_args(params: &TranscodeParams) -> Vec<String> {
         ]);
     }
 
-    if is_hevc_copy {
+    if use_fmp4 {
         // Apple HLS spec: HEVC must be delivered in fMP4/CMAF segments, not MPEG-TS.
+        // Other video goes in fMP4 when the client prefers it.
         // Use just the filename for init; ffmpeg places it alongside the segments.
         //
         // -start_at_zero: shifts all timestamps so the first DTS = 0.
@@ -2253,7 +2272,6 @@ pub fn generate_variant_playlist(
     let runtime_ticks = session.runtime_ticks;
     let segment_length = session.segment_length;
     let play_session_id = &session.id;
-    let start_time_secs = session.start_time_secs;
     let use_fmp4 = session.use_fmp4();
     // fMP4 segments require HLS version 7; standard TS segments need version 6.
     let version = if use_fmp4 { 7u32 } else { 6u32 };
@@ -2309,17 +2327,12 @@ pub fn generate_variant_playlist(
     buf.push_str(&format!("#EXT-X-VERSION:{}\n", version));
     buf.push_str(&format!("#EXT-X-TARGETDURATION:{}\n", target_duration));
     buf.push_str("#EXT-X-MEDIA-SEQUENCE:0\n");
-    // EXT-X-START is only useful for TS segments: for fMP4 the synthetic playlist
-    // always starts at segment_00000 (no -start_number offset) and the Jellyfin
-    // Web client drives seeking via video.currentTime. Emitting EXT-X-START for
-    // fMP4 causes hls.js to attempt an in-buffer MSE seek on the very first
-    // segment, which triggers a decode error in browsers playing HEVC 10-bit.
-    if start_time_secs > 0 && !use_fmp4 {
-        buf.push_str(&format!(
-            "#EXT-X-START:TIME-OFFSET={:.6},PRECISE=YES\n",
-            start_time_secs as f64
-        ));
-    }
+    // No EXT-X-START: this playlist always describes the whole title from
+    // segment 0, and the client seeks by requesting the segment at its resume
+    // position (that request starts ffmpeg there). A start offset in the
+    // playlist makes a client that honours it request a segment that does not
+    // exist yet, and one that ignores it request segment 0 first and then seek
+    // — restarting the transcode twice.
     if use_fmp4 {
         buf.push_str(&format!(
             "#EXT-X-MAP:URI=\"init.mp4?PlaySessionId={}\"\n",
@@ -3091,7 +3104,7 @@ mod tests {
         let args = build_hls_args(&TranscodeParams {
             video_codec: "copy".into(),
             source_video_codec: Some("hevc".into()),
-            hevc_in_ts: true,
+            segment_container: Some(SegmentContainer::Ts),
             ..default_hls(PathBuf::from("/tmp/test_hevc_ts"))
         });
 
@@ -3105,8 +3118,29 @@ mod tests {
         );
 
         let mut session = hevc_session("copy", None);
-        session.hevc_in_ts = true;
+        session.segment_container = Some(SegmentContainer::Ts);
         assert!(!session.use_fmp4());
+    }
+
+    #[test]
+    fn hls_transcode_for_an_fmp4_client_writes_fmp4_segments() {
+        let args = build_hls_args(&TranscodeParams {
+            video_codec: "h264".into(),
+            source_video_codec: Some("hevc".into()),
+            segment_container: Some(SegmentContainer::Fmp4),
+            ..default_hls(PathBuf::from("/tmp/test_h264_fmp4"))
+        });
+        assert_eq!(arg_after(&args, "-hls_segment_type"), Some("fmp4"));
+        assert_eq!(
+            arg_after(&args, "-hls_fmp4_init_filename"),
+            Some("init.mp4")
+        );
+        // The HEVC sample-entry tag is for an HEVC copy only.
+        assert_eq!(arg_after(&args, "-tag:v"), None);
+        assert!(
+            args.iter()
+                .any(|a| a.contains("segment_") && a.ends_with(".m4s"))
+        );
     }
 
     #[test]
@@ -3301,7 +3335,7 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
-            hevc_in_ts: false,
+            segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
@@ -3517,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn resumed_vod_playlist_advertises_start_offset_and_full_seek_map() {
+    fn a_resumed_vod_playlist_is_still_the_full_one_from_zero() {
         let session = TranscodeSession {
             id: "play-session".into(),
             user_id: Uuid::nil(),
@@ -3533,7 +3567,7 @@ mod tests {
             audio_stream_index: None,
             audio_channels: None,
             source_audio_index: None,
-            hevc_in_ts: false,
+            segment_container: None,
             input_is_hls: false,
             subtitle_stream_index: None,
             burn_subtitle: false,
@@ -3565,7 +3599,7 @@ mod tests {
 
         let playlist = generate_variant_playlist(&session, "");
 
-        assert!(playlist.contains("#EXT-X-START:TIME-OFFSET=30.000000,PRECISE=YES"));
+        assert!(!playlist.contains("#EXT-X-START"));
         assert!(playlist.contains("segment_00000.ts?PlaySessionId=play-session&runtimeTicks=0&actualSegmentLengthTicks=60000000"));
         assert!(playlist.contains("segment_00005.ts?PlaySessionId=play-session&runtimeTicks=300000000&actualSegmentLengthTicks=60000000"));
     }
