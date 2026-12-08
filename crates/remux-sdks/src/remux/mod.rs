@@ -1,12 +1,16 @@
 pub mod codecs;
+pub mod discover_catalog;
 pub mod metadata_language;
 pub mod provider_ids;
+pub mod tmdb_lookup;
 pub use codecs::{
     AudioCodec, AudioContainer, CodecProfileType, DlnaProfileType, SubtitleCodec,
     TranscodingProtocol, VideoCodec, VideoContainer,
 };
+pub use discover_catalog::*;
 pub use metadata_language::{InvalidMetadataLanguage, MetadataLanguage};
 pub use provider_ids::{AnyProviderIds, ExternalIdProvider};
+pub use tmdb_lookup::*;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use http::{HeaderValue, Method};
@@ -318,6 +322,9 @@ pub enum AddonOptionType {
     },
     /// Repeatable input — e.g. multiple Deezer playlist IDs on one addon.
     StringList,
+    /// TMDB discover catalog definitions, stored as JSON text like
+    /// `Textarea` and edited with a form in the dashboard.
+    DiscoverCatalogs,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -483,6 +490,8 @@ pub struct AddonCatalogDto {
     /// is kept in sync on every library refresh.
     #[serde(default)]
     pub collection: bool,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 /// Per-catalog settings update — one entry in `POST /addons/{id}/catalogs`.
@@ -499,6 +508,8 @@ pub struct UpdateAddonCatalogRequest {
     /// Keep a manual collection in sync with this catalog. `None` keeps the
     /// current setting.
     pub collection: Option<bool>,
+    /// Days of the year the catalog is in season; `None` is all year.
+    pub window: Option<YearlyWindow>,
 }
 
 fn deserialize_optional<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -535,7 +546,7 @@ pub enum DefaultWebClient {
 }
 
 impl DefaultWebClient {
-    pub const ALL: [Self; 2] = [Self::Jellyfin, Self::Remux];
+    pub const ALL: [Self; 2] = [Self::Remux, Self::Jellyfin];
 
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -733,6 +744,12 @@ pub struct ServerConfiguration {
     pub cache_path: Option<String>,
     #[default(Some(3))]
     pub log_file_retention_days: Option<i32>,
+    /// Directory the Backup Database task writes to; unset means `<data dir>/backups`.
+    #[default(None)]
+    pub database_backup_path: Option<String>,
+    /// How many database backups the Backup Database task keeps (at least 1).
+    #[default(Some(3))]
+    pub database_backup_keep: Option<i32>,
     #[default(Some(false))]
     pub is_startup_wizard_completed: Option<bool>,
     #[default(Some(DefaultWebClient::Jellyfin))]
@@ -802,6 +819,10 @@ pub struct ServerConfiguration {
     /// Show streams that don't match any group individually (default true).
     #[default(Some(true))]
     pub stream_groups_show_ungrouped: Option<bool>,
+    /// Keep the streams a group stands in for listed below the groups too, so
+    /// the groups act as shortcuts above the full list (default false).
+    #[default(Some(false))]
+    pub stream_groups_list_grouped: Option<bool>,
     /// Rank the stream groups themselves with the media source sort mode, by
     /// the best stream in each. Off keeps the order set on the groups page.
     #[default(Some(false))]
@@ -4697,7 +4718,8 @@ pub enum FilterRule {
     /// uses). Attributes most of the library has are dropped and only the
     /// strongest are kept. A title of the same kind as one of those plays
     /// matches when it shares enough of them (in `genre` mode, also a person
-    /// in common), the user may see it and hasn't played it; its rating,
+    /// in common; in `mixed` mode, an actor, director or writer), the
+    /// user may see it and hasn't played it; its rating,
     /// weighted by its vote count, scales its score. The best `limit`
     /// matches are kept. The collection lists them best first unless it or
     /// the client picks another sort. Every field has a default, so
@@ -4714,14 +4736,50 @@ pub enum FilterRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window_days: Option<u32>,
         /// How many of the strongest attributes to keep (default 12, 4 for
-        /// genres).
+        /// genres). In `mixed` mode, per dimension, genres keeping at most 4.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         top_attributes: Option<u32>,
         /// Drop attributes carried by more than this share (0-1) of the
         /// titles of a kind.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_share: Option<f64>,
-        /// How many of the kept attributes a title must share.
+        /// How many of the kept attributes a title must share (default 1, 2
+        /// for genres).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_overlap: Option<u32>,
+        /// How many of the best matches to keep; 0 keeps them all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// One recommendation row per seed: titles like one thing the requesting
+    /// user played lately, ranked the way `ForYou` ranks them. `seed` picks
+    /// what the row is about and `index` which one (1 = the first):
+    /// - `title`: the `index`th most recent distinct play (an episode counts
+    ///   as its series). A title of the same kind matches when it shares at
+    ///   least `min_overlap` of that play's genres, top-billed cast,
+    ///   directors and creators, writers and studios, each weighted by rarity.
+    /// - `genre`, `actor`, `director`, `writer`, `studio`: the `index`th
+    ///   strongest attribute of that dimension in the user's recent plays (as
+    ///   `ForYou` weighs them). A title matches when it has it.
+    ///
+    /// Only plays of the kinds the collection lists count. `name`, when set,
+    /// is the collection's name for the requesting user, with `{seed}`
+    /// replaced by the seed's name (e.g. "Because you watched {seed}").
+    /// Without a requesting user, or a seed at `index`, nothing matches.
+    RecentSeed {
+        #[serde(default)]
+        seed: RecentSeedKind,
+        /// Which seed, from 1.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        index: Option<u32>,
+        /// The collection's name for the requesting user; `{seed}` is
+        /// replaced by the seed's name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Ignore plays older than this many days.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window_days: Option<u32>,
+        /// For `title`: how many of the play's attributes a title must share.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         min_overlap: Option<u32>,
         /// How many of the best matches to keep; 0 keeps them all.
@@ -4751,6 +4809,40 @@ pub enum ForYouDimension {
     Director,
     Writer,
     Studio,
+    /// All of the above at once: the strongest attributes of each
+    /// dimension, each weighted by rarity, so a match shares several kinds
+    /// of taste rather than one.
+    Mixed,
+}
+
+/// What a `RecentSeed` row is about.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecentSeedKind {
+    /// One recently played title.
+    #[default]
+    Title,
+    Genre,
+    /// A top-billed actor.
+    Actor,
+    /// A director, or the creator of a series.
+    Director,
+    Writer,
+    Studio,
+}
+
+impl RecentSeedKind {
+    /// The `ForYou` dimension of an attribute seed; `None` for `Title`.
+    pub fn dimension(self) -> Option<ForYouDimension> {
+        match self {
+            Self::Title => None,
+            Self::Genre => Some(ForYouDimension::Genre),
+            Self::Actor => Some(ForYouDimension::Actor),
+            Self::Director => Some(ForYouDimension::Director),
+            Self::Writer => Some(ForYouDimension::Writer),
+            Self::Studio => Some(ForYouDimension::Studio),
+        }
+    }
 }
 
 impl FilterRule {
@@ -4784,12 +4876,14 @@ impl CollectionFilter {
                         | FilterRule::Watchlist { .. }
                         | FilterRule::Played { .. }
                         | FilterRule::ForYou { .. }
+                        | FilterRule::RecentSeed { .. }
                 )
             })
     }
 
-    /// The first `ForYou` rule in the filter. A collection with one lists its
-    /// matches best first unless it or the client chose another order.
+    /// The first ranked rule (`ForYou` or `RecentSeed`) in the filter. A
+    /// collection with one lists its matches best first unless it or the
+    /// client chose another order.
     pub fn for_you_rule(&self) -> Option<&FilterRule> {
         self.groups
             .iter()
@@ -4797,7 +4891,20 @@ impl CollectionFilter {
                 g.rules
                     .iter()
             })
-            .find(|r| matches!(r, FilterRule::ForYou { .. }))
+            .find(|r| {
+                matches!(r, FilterRule::ForYou { .. } | FilterRule::RecentSeed { .. })
+            })
+    }
+
+    /// The first `RecentSeed` rule with a `name` template.
+    pub fn recent_seed_name_rule(&self) -> Option<&FilterRule> {
+        self.groups
+            .iter()
+            .flat_map(|g| {
+                g.rules
+                    .iter()
+            })
+            .find(|r| matches!(r, FilterRule::RecentSeed { name: Some(_), .. }))
     }
 
     /// Whether every item this filter returns is upcoming, which makes the
@@ -6454,6 +6561,18 @@ impl Endpoint for PublicSystemInfo {
     }
 }
 
+/// `GET /system/info`. `ProgramDataPath` is filled for admins only.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GetSystemInfo;
+
+impl Endpoint for GetSystemInfo {
+    type Output = SystemInfo;
+
+    fn path(&self) -> String {
+        "/system/info".into()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct RestartServer;
 
@@ -8014,6 +8133,295 @@ impl Endpoint for SetUserAddons {
     }
     fn body(&self) -> Body {
         Body::Json(serde_json::to_value(&self.addon_ids).unwrap_or_default())
+    }
+}
+
+/// What a tracking service can be sent, and what a connection is sent.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerEventKind {
+    PlaybackStart,
+    PlaybackProgress,
+    PlaybackStop,
+    MarkPlayed,
+    MarkUnplayed,
+    MarkFavorite,
+    UnmarkFavorite,
+    Rating,
+}
+
+/// The state of a user's connection to a tracker.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerStatus {
+    #[default]
+    Disconnected,
+    Connected,
+    /// Last sync failed for a reason the user cannot fix.
+    Error,
+    /// Credentials rejected. The UI offers a reconnect.
+    AuthExpired,
+}
+
+/// Whether a tracker's last failure was a blip (retryable) or needs
+/// attention (permanent).
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+#[cfg_attr(
+    feature = "sqlx",
+    derive(sqlx::Type),
+    sqlx(type_name = "TEXT", rename_all = "snake_case")
+)]
+#[serde(rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum MediaTrackerErrorKind {
+    Retryable,
+    Permanent,
+}
+
+/// How a tracker signs in, which decides the connect UI.
+#[derive(
+    strum_macros::EnumString,
+    strum_macros::Display,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+)]
+pub enum TrackerAuthFlow {
+    /// The user pastes a value, described by `connect_fields`.
+    #[serde(rename = "token")]
+    #[strum(serialize = "token")]
+    Token,
+    /// The user enters a code on the provider's site; the server polls.
+    #[serde(rename = "oauth_device_code")]
+    #[strum(serialize = "oauth_device_code")]
+    OAuthDeviceCode,
+    /// Redirect plus callback. Needs a publicly reachable server.
+    #[serde(rename = "oauth_redirect")]
+    #[strum(serialize = "oauth_redirect")]
+    OAuthRedirect,
+}
+
+/// A user's connection to one enabled tracker addon (#207), as listed by
+/// `GET /remux/users/{id}/trackers`. Addons the user has not connected are
+/// listed too, as `Disconnected`, so a client knows what it can offer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerConnection {
+    pub addon_id: Uuid,
+    pub name: String,
+    /// Which connect UI to show.
+    pub auth_flow: TrackerAuthFlow,
+    /// For `token`: the form to fill in, sent back keyed by field id.
+    #[serde(default)]
+    pub connect_fields: Vec<AddonOption>,
+    pub status: MediaTrackerStatus,
+    pub last_success_at: Option<NaiveDateTime>,
+    pub last_error_at: Option<NaiveDateTime>,
+    pub last_error: Option<String>,
+    pub last_error_kind: Option<MediaTrackerErrorKind>,
+    /// What the tracker can be sent.
+    #[serde(default)]
+    pub supported_events: Vec<MediaTrackerEventKind>,
+    /// What this connection is sent. Empty turns pushing off. Before a
+    /// connection exists, what a new one would be sent.
+    #[serde(default)]
+    pub event_filters: Vec<MediaTrackerEventKind>,
+    /// Whether an item no longer watched on the tracker is un-played here,
+    /// when an earlier import found it watched there. Off by default.
+    #[serde(default)]
+    pub mirror_unwatched: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDeviceCode {
+    pub verification_url: String,
+    pub user_code: String,
+    /// Send back to the poll endpoint.
+    pub poll_token: String,
+    /// Seconds. Poll no faster than this.
+    pub interval: u64,
+    /// Seconds until the code expires.
+    pub expires_in: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackerDevicePollStatus {
+    /// Not approved yet. Poll again after `interval`.
+    Pending,
+    /// Declined or expired. Start over.
+    Denied,
+    Connected,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerDevicePoll {
+    pub status: TrackerDevicePollStatus,
+    /// Set once `connected`.
+    pub connection: Option<TrackerConnection>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GetUserTrackers {
+    pub user_id: Uuid,
+}
+
+impl Endpoint for GetUserTrackers {
+    type Output = Vec<TrackerConnection>;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers", self.user_id)
+    }
+}
+
+/// Connects a tracker that signs in with a pasted token. `fields` holds its
+/// `connectFields`, keyed by id.
+#[derive(Debug, Clone)]
+pub struct ConnectTrackerWithToken {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub fields: serde_json::Value,
+}
+
+impl Endpoint for ConnectTrackerWithToken {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/token",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(
+            self.fields
+                .clone(),
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct BeginTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for BeginTrackerDeviceCode {
+    type Output = TrackerDeviceCode;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PollTrackerDeviceCode {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub poll_token: String,
+}
+
+impl Endpoint for PollTrackerDeviceCode {
+    type Output = TrackerDevicePoll;
+    fn path(&self) -> String {
+        format!(
+            "/remux/users/{}/trackers/{}/device/poll",
+            self.user_id, self.addon_id
+        )
+    }
+    fn method(&self) -> Method {
+        Method::POST
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "pollToken": self.poll_token }))
+    }
+}
+
+/// Chooses which events a connection is sent.
+#[derive(Debug, Clone)]
+pub struct SetTrackerEvents {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+    pub event_filters: Vec<MediaTrackerEventKind>,
+}
+
+impl Endpoint for SetTrackerEvents {
+    type Output = TrackerConnection;
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::PUT
+    }
+    fn body(&self) -> Body {
+        Body::Json(serde_json::json!({ "eventFilters": self.event_filters }))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct DisconnectTracker {
+    pub user_id: Uuid,
+    pub addon_id: Uuid,
+}
+
+impl Endpoint for DisconnectTracker {
+    type Output = ();
+    fn path(&self) -> String {
+        format!("/remux/users/{}/trackers/{}", self.user_id, self.addon_id)
+    }
+    fn method(&self) -> Method {
+        Method::DELETE
     }
 }
 
@@ -11026,6 +11434,73 @@ mod tests {
         };
         assert_eq!(filter.for_you_rule(), Some(&rule));
         assert_eq!(CollectionFilter::default().for_you_rule(), None);
+    }
+
+    #[test]
+    fn for_you_mixed_dimension_round_trips() {
+        let mixed: FilterRule =
+            serde_json::from_str(r#"{"field":"for_you","dimension":"mixed"}"#).unwrap();
+        assert!(matches!(
+            mixed,
+            FilterRule::ForYou {
+                dimension: ForYouDimension::Mixed,
+                min_overlap: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(&mixed).unwrap(),
+            serde_json::json!({"field": "for_you", "dimension": "mixed"})
+        );
+    }
+
+    #[test]
+    fn recent_seed_rule_round_trips_and_is_per_user() {
+        let rule: FilterRule = serde_json::from_str(
+            r#"{"field":"recent_seed","seed":"actor","index":2,"name":"More with {seed}"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rule,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Actor,
+                index: Some(2),
+                name: Some("More with {seed}".into()),
+                window_days: None,
+                min_overlap: None,
+                limit: None,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(&rule).unwrap(),
+            serde_json::json!({"field": "recent_seed", "seed": "actor", "index": 2, "name": "More with {seed}"})
+        );
+        let bare: FilterRule =
+            serde_json::from_str(r#"{"field":"recent_seed"}"#).unwrap();
+        assert!(matches!(
+            bare,
+            FilterRule::RecentSeed {
+                seed: RecentSeedKind::Title,
+                name: None,
+                ..
+            }
+        ));
+        let filter = |rule: FilterRule| CollectionFilter {
+            groups: vec![FilterGroup {
+                rules: vec![rule],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(filter(rule.clone()).is_per_user());
+        assert_eq!(filter(rule.clone()).for_you_rule(), Some(&rule));
+        assert_eq!(filter(rule.clone()).recent_seed_name_rule(), Some(&rule));
+        assert_eq!(filter(bare).recent_seed_name_rule(), None);
+        assert_eq!(RecentSeedKind::Title.dimension(), None);
+        assert_eq!(
+            RecentSeedKind::Director.dimension(),
+            Some(ForYouDimension::Director)
+        );
     }
 
     #[test]

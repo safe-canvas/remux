@@ -99,6 +99,45 @@ pub(crate) struct DefaultStreamPrefs<'a> {
     pub remembered_audio: Option<i64>,
     pub remembered_subtitle: Option<i64>,
     pub remembered_languages: &'a remux_sdks::remux::RememberedLanguages,
+    /// What the user last got another episode of the show from; a source
+    /// that continues it ranks first among equally fit sources.
+    pub continuation: Continuation<'a>,
+}
+
+/// What the user last got another episode of the show from: the add-on's
+/// `bingeGroup` (per series) and, for add-ons that send none, the torrent
+/// info hash (per season).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Continuation<'a> {
+    pub binge_group: Option<&'a str>,
+    pub info_hash: Option<&'a str>,
+}
+
+impl Continuation<'_> {
+    /// Whether `source` continues it: same binge group when the source has
+    /// one, else same torrent.
+    pub fn continued_by(&self, source: &db::Media) -> bool {
+        let Some(si) = source
+            .stream_info
+            .as_ref()
+        else {
+            return false;
+        };
+        match si
+            .binge_group
+            .as_deref()
+            .filter(|group| !group.is_empty())
+        {
+            Some(group) => self.binge_group == Some(group),
+            None => self
+                .info_hash
+                .zip(
+                    si.torrent_info_hash
+                        .as_deref(),
+                )
+                .is_some_and(|(season, own)| season.eq_ignore_ascii_case(own)),
+        }
+    }
 }
 
 pub(crate) struct StreamServiceConfig {
@@ -124,6 +163,9 @@ pub(crate) struct StreamService {
     user_id: Option<Uuid>,
     /// Rank group representatives too (`stream_groups_auto_sort`); read in `load`.
     sort_groups: bool,
+    /// Keep a group's streams listed below the groups
+    /// (`stream_groups_list_grouped`); read in `load`.
+    list_grouped: bool,
     // Populated by resolve()
     group: Option<(Uuid, String, Vec<db::Media>)>,
     stream: Option<db::Media>,
@@ -184,15 +226,21 @@ impl StreamService {
     /// feasible for it (only ever true for a local source) — the one place
     /// that per-source flag is applied, so every caller ranks the same way.
     /// Stable: sources the key ranks equal keep their input order, which
-    /// `SortMediaSourcesMode::AddonOrder` relies on.
+    /// `SortMediaSourcesMode::AddonOrder` relies on. The items `same_release`
+    /// marks rank first among those with the same fit, readiness and cost.
     pub fn rank_sources<T>(
         items: &mut [T],
         ranking: crate::device_profile::SourceRankingContext<'_>,
+        same_release: impl Fn(&T) -> bool,
         describe: impl Fn(&T) -> (api::MediaSourceInfo, bool),
     ) {
         items.sort_by_cached_key(|item| {
             let (info, allow_subtitle_extraction) = describe(item);
-            std::cmp::Reverse(ranking.sort_key(&info, allow_subtitle_extraction))
+            std::cmp::Reverse(
+                ranking
+                    .sort_key(&info, allow_subtitle_extraction)
+                    .with_same_release(ranking.mode, same_release(item)),
+            )
         });
     }
 
@@ -265,7 +313,12 @@ impl StreamService {
             return Default::default();
         }
         let extraction = Self::subtitle_extraction_by_id(db, sources).await;
-        Self::rank_sources(sources, ranking, |source| {
+        let same_release = |source: &db::Media| {
+            prefs
+                .continuation
+                .continued_by(source)
+        };
+        let describe = |source: &db::Media| {
             let allow_subtitle_extraction = extraction
                 .get(&source.id)
                 .copied()
@@ -292,7 +345,26 @@ impl StreamService {
                 prefs.remembered_languages,
             );
             (info, allow_subtitle_extraction)
+        };
+        // The group entries stay above the streams listed below them
+        // (`stream_groups_list_grouped`), each part ranked on its own, so a
+        // group entry never lands between the streams.
+        sources.sort_by_key(|source| {
+            source
+                .group_id
+                .is_none()
         });
+        let split = sources
+            .iter()
+            .position(|source| {
+                source
+                    .group_id
+                    .is_none()
+            })
+            .unwrap_or(sources.len());
+        let (groups, streams) = sources.split_at_mut(split);
+        Self::rank_sources(groups, ranking, &same_release, &describe);
+        Self::rank_sources(streams, ranking, &same_release, &describe);
         extraction
     }
 
@@ -305,6 +377,7 @@ impl StreamService {
             stream_filter: cfg.stream_filter,
             user_id: cfg.user_id,
             sort_groups: false,
+            list_grouped: false,
             group: None,
             stream: None,
             streams: vec![],
@@ -322,14 +395,18 @@ impl StreamService {
         ranking: Option<SourceRankingContext<'_>>,
         prefs: DefaultStreamPrefs<'_>,
     ) -> anyhow::Result<()> {
-        self.sort_groups = db::Settings::get_config_or_default(
+        let server_config = db::Settings::get_config_or_default(
             &self
                 .ctx
                 .db,
         )
-        .await
-        .stream_groups_auto_sort
-        .unwrap_or(false);
+        .await;
+        self.sort_groups = server_config
+            .stream_groups_auto_sort
+            .unwrap_or(false);
+        self.list_grouped = server_config
+            .stream_groups_list_grouped
+            .unwrap_or(false);
         if media.kind == db::MediaKind::StreamGroup {
             if let Ok(Some(mut parent)) = db::Media::get_by_id(
                 &self
@@ -425,7 +502,12 @@ impl StreamService {
             ),
             None => db::StreamGroup::fallback_pools(&groups, &raw),
         };
-        let streams = db::StreamGroup::lay_out(&groups, raw, self.show_ungrouped);
+        let streams = db::StreamGroup::lay_out(
+            &groups,
+            raw,
+            self.show_ungrouped,
+            self.list_grouped,
+        );
         let streams = if let Some(sf) = user_filter {
             let before = streams.len();
             let filtered = db::apply_stream_filter(sf, streams);
@@ -921,10 +1003,26 @@ impl StreamService {
 
         let candidates = if specific_requested {
             let sid = requested_id.unwrap();
-            all_streams
+            let mut picked: Vec<db::Media> = all_streams
                 .into_iter()
                 .filter(|s| s.id == sid)
-                .collect()
+                .collect();
+            // With `stream_groups_list_grouped` a group's representative is
+            // listed again as itself below the groups: asked for the stream,
+            // serve the stream, not the group entry.
+            if picked
+                .iter()
+                .any(|s| {
+                    s.group_id
+                        .is_none()
+                })
+            {
+                picked.retain(|s| {
+                    s.group_id
+                        .is_none()
+                });
+            }
+            picked
         } else {
             // No specific stream requested — either no ID at all, or
             // media_source_id == item_id (Android TV auto-play sends this
@@ -1448,6 +1546,23 @@ impl StreamService {
                         play_session_id,
                         self.item_id,
                     ),
+                    effective_stream_id,
+                    std::time::Duration::from_secs(24 * 3600),
+                );
+        }
+        // A version the user picked is the device's pick for the item, like a
+        // group's (`save_preference`): a download or stream URL that names
+        // only the item (jellyfin-web's Download and Copy Stream URL) gets it
+        // instead of the top-ranked release.
+        if self
+            .group
+            .is_none()
+            && specific_requested
+        {
+            self.ctx
+                .store
+                .save(
+                    crate::store_keys::device_stream(self.item_id, device_id),
                     effective_stream_id,
                     std::time::Duration::from_secs(24 * 3600),
                 );
@@ -2291,6 +2406,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2359,6 +2475,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            continuation: Default::default(),
         };
         let ranking = SourceRankingContext {
             mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
@@ -2388,6 +2505,89 @@ mod tests {
         )
         .await;
         assert_eq!(ids(&on), vec![plain.id, with_pgs.id], "ranked like sources");
+    }
+
+    /// With group sorting on and the grouped streams listed too, the group
+    /// entries are ranked among themselves and stay above the streams, which
+    /// are ranked among themselves.
+    #[tokio::test]
+    async fn group_sorting_keeps_the_groups_above_the_listed_streams() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let mut with_pgs = insert_test_source(ctx).await;
+        with_pgs
+            .probe_data
+            .as_mut()
+            .unwrap()
+            .media_streams
+            .push(api::MediaStream {
+                codec: Some("pgssub".to_string()),
+                type_: MediaStreamType::Subtitle,
+                index: 2,
+                language: Some("eng".to_string()),
+                ..Default::default()
+            });
+        let plain = insert_test_source(ctx).await;
+        let group = |s: &db::Media| db::Media {
+            group_id: Some(Uuid::new_v4()),
+            ..s.clone()
+        };
+        let (group_pgs, group_plain) = (group(&with_pgs), group(&plain));
+
+        let user_cfg = api::UserConfiguration {
+            subtitle_language_preference: Some("eng".to_string()),
+            subtitle_mode: remux_sdks::remux::SubtitleMode::Always,
+            ..Default::default()
+        };
+        let prefs = DefaultStreamPrefs {
+            user_cfg: &user_cfg,
+            server_metadata_language: None,
+            original_language: None,
+            requested_audio: None,
+            requested_subtitle: None,
+            remembered_audio: None,
+            remembered_subtitle: None,
+            remembered_languages: &Default::default(),
+            continuation: Default::default(),
+        };
+        let ranking = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Compatibility,
+            device_profile: None,
+            is_4k_capable: true,
+            subtitle_mode: remux_sdks::remux::EmbeddedSubtitleHandling::Burn,
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+
+        // The burn-in source ranks below the plain one, in both parts.
+        let mut sources = vec![
+            with_pgs.clone(),
+            group_pgs.clone(),
+            plain.clone(),
+            group_plain.clone(),
+        ];
+        StreamService::rank_media_sources_with_groups(
+            &ctx.db,
+            &mut sources,
+            ranking,
+            prefs,
+            true,
+        )
+        .await;
+        assert_eq!(
+            sources
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>(),
+            vec![
+                (plain.id, group_plain.group_id),
+                (with_pgs.id, group_pgs.group_id),
+                (plain.id, None),
+                (with_pgs.id, None),
+            ]
+        );
     }
 
     /// Candidates come out in the order PlaybackInfo lists them, and the
@@ -2442,6 +2642,7 @@ mod tests {
             remembered_audio: None,
             remembered_subtitle: None,
             remembered_languages: &Default::default(),
+            continuation: Default::default(),
         };
         let candidates = vec![low.clone(), high.clone()];
         let order = async |candidates: Vec<db::Media>, ranking| {
@@ -2490,6 +2691,140 @@ mod tests {
             order(grouped, Some(ranking)).await,
             vec![low.id, high.id],
             "group order is admin-authored and never re-ranked"
+        );
+    }
+
+    /// A source that continues what the user got another episode from (its
+    /// binge group, else its torrent) ranks first among sources that fit, are
+    /// ready and cost alike, but never above a ready one, and not in Quality
+    /// mode.
+    #[tokio::test]
+    async fn rank_media_sources_keeps_a_show_on_one_release() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let release = |mut media: db::Media, filename: &str, hash: &str| {
+            media.probe_data = None;
+            let si = media
+                .stream_info
+                .as_mut()
+                .unwrap();
+            si.filename = Some(filename.to_string());
+            si.torrent_info_hash = Some(hash.to_string());
+            media
+        };
+        let other = release(
+            insert_test_source(ctx).await,
+            "Show.S01E02.2160p.BluRay.x265-GROUP.mkv",
+            "aaaa",
+        );
+        let pack = release(
+            insert_test_source(ctx).await,
+            "Show.S01.1080p.WEB-DL.x264-GROUP.mkv",
+            "BBBB",
+        );
+        let ranking = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Best,
+            device_profile: None,
+            is_4k_capable: true,
+            subtitle_mode: Default::default(),
+            explicit_subtitle_index: None,
+            max_bitrate: None,
+        };
+        let user_cfg = api::UserConfiguration::default();
+        let order = async |mut sources: Vec<db::Media>,
+                           ranking: SourceRankingContext<'_>,
+                           continuation: Continuation<'_>| {
+            let prefs = DefaultStreamPrefs {
+                user_cfg: &user_cfg,
+                server_metadata_language: None,
+                original_language: None,
+                requested_audio: None,
+                requested_subtitle: None,
+                remembered_audio: None,
+                remembered_subtitle: None,
+                remembered_languages: &Default::default(),
+                continuation,
+            };
+            StreamService::rank_media_sources(&ctx.db, &mut sources, ranking, prefs)
+                .await;
+            sources
+                .into_iter()
+                .map(|s| s.id)
+                .collect::<Vec<_>>()
+        };
+        let both = vec![other.clone(), pack.clone()];
+        let hash = |info_hash| Continuation {
+            binge_group: None,
+            info_hash: Some(info_hash),
+        };
+
+        assert_eq!(
+            order(both.clone(), ranking, Default::default()).await,
+            vec![other.id, pack.id],
+            "without a season pick the better release wins"
+        );
+        assert_eq!(
+            order(both.clone(), ranking, hash("bbbb")).await,
+            vec![pack.id, other.id],
+            "the season's torrent wins among sources that play alike"
+        );
+        let addon_order = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::AddonOrder,
+            ..ranking
+        };
+        assert_eq!(
+            order(both.clone(), addon_order, hash("bbbb")).await,
+            vec![pack.id, other.id],
+            "addon order also keeps the season's torrent"
+        );
+        let quality = SourceRankingContext {
+            mode: remux_sdks::remux::SortMediaSourcesMode::Quality,
+            ..ranking
+        };
+        assert_eq!(
+            order(both.clone(), quality, hash("bbbb")).await,
+            vec![other.id, pack.id],
+            "quality mode ranks the source alone"
+        );
+
+        let mut cached = other.clone();
+        cached
+            .stream_info
+            .as_mut()
+            .unwrap()
+            .service_cached = Some(true);
+        assert_eq!(
+            order(vec![pack.clone(), cached.clone()], ranking, hash("bbbb")).await,
+            vec![cached.id, pack.id],
+            "a ready release still beats the season's torrent"
+        );
+
+        let grouped = |mut media: db::Media, group: &str| {
+            media
+                .stream_info
+                .as_mut()
+                .unwrap()
+                .binge_group = Some(group.to_string());
+            media
+        };
+        let other = grouped(other, "addon|1080p|GROUP");
+        let pack = grouped(pack, "addon|720p|OTHER");
+        let both = vec![other.clone(), pack.clone()];
+        let group = |binge_group| Continuation {
+            binge_group: Some(binge_group),
+            info_hash: Some("bbbb"),
+        };
+        assert_eq!(
+            order(both.clone(), ranking, group("addon|720p|OTHER")).await,
+            vec![pack.id, other.id],
+            "the series' binge group wins among sources that play alike"
+        );
+        assert_eq!(
+            order(both.clone(), ranking, group("addon|2160p|NEW")).await,
+            vec![other.id, pack.id],
+            "a source with a binge group matches on it, not on its torrent"
         );
     }
 
@@ -3020,6 +3355,39 @@ mod tests {
             "a specific request keeps the selection's pool"
         );
         assert!(restrict);
+    }
+
+    /// With `stream_groups_list_grouped` a group's representative is also
+    /// listed as itself; a request for that stream gets the stream, not the
+    /// group entry.
+    #[tokio::test]
+    async fn a_requested_stream_listed_below_its_group_is_served_as_itself() {
+        use crate::integration_test::{authenticated_server, insert_test_source};
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let plain = insert_test_source(ctx).await;
+        let mut representative = plain.clone();
+        representative.group_id = Some(uuid::Uuid::new_v4());
+        let other = insert_test_source(ctx).await;
+        let mut service = StreamService::new(StreamServiceConfig {
+            ctx: ctx.clone(),
+            item_id: uuid::Uuid::new_v4(),
+            requested_id: Some(plain.id),
+            show_ungrouped: true,
+            stream_filter: None,
+            user_id: None,
+        });
+        service.streams = vec![representative, plain.clone(), other];
+
+        let sel = service.select_streams();
+        assert!(sel.specific_requested);
+        assert_eq!(
+            sel.candidates
+                .iter()
+                .map(|s| (s.id, s.group_id))
+                .collect::<Vec<_>>(),
+            vec![(plain.id, None)]
+        );
     }
 
     /// What a caller removes (a download drops releases the debrid service
