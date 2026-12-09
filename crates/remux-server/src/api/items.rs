@@ -22,7 +22,7 @@ use tracing::{debug, info, warn};
 use uuid::{Uuid, uuid};
 
 use crate::{
-    AppState, OptionExt, ResultExt, api,
+    AppState, IntoApiError, OptionExt, ResultExt, api,
     common::{TickUnit, ToRunTimeTicks},
     db,
     db::auth,
@@ -68,7 +68,8 @@ fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
             && !matches!(
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
-            ),
+            )
+            && !crate::api::playlists::WatchlistPlaylist::is(&item.id),
     );
     let allow_download = user
         .policy
@@ -960,6 +961,18 @@ pub async fn get_items(
             // The same check as `GET /Playlists/{id}/Items`: another user's
             // private playlist is not readable by its id.
             crate::api::playlists::require_playlist_read(parent, &session)?;
+            if let Some(watchlist) =
+                crate::api::playlists::WatchlistPlaylist::of(parent)
+            {
+                let (items, total) = watchlist
+                    .items(&state, &session, q.clone(), hide_sources)
+                    .await?;
+                return Ok(ItemsQueryResultBuilder::with_dtos(session, items, total)
+                    .with_fields(
+                        q.fields
+                            .clone(),
+                    ));
+            }
             let relations = db::MediaRelation::get_playlist_items(
                 &state
                     .ctx
@@ -1812,6 +1825,10 @@ pub async fn delete_item(
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    if crate::api::playlists::WatchlistPlaylist::is(&id) {
+        return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
+            .context_forbidden("The watchlist playlist can't be deleted"));
+    }
     db::Media::delete(
         &state
             .ctx
@@ -2704,6 +2721,10 @@ async fn item_for_user(
                 .parsed_device_profile(),
         );
     let ranking_ctx = SourceRankingContext {
+        permissions: crate::playback::decision::PlaybackPermissions::for_user(
+            &encoding_cfg,
+            Some(&session.user),
+        ),
         mode: server_config
             .sort_media_sources
             .unwrap_or_default(),
@@ -3238,6 +3259,7 @@ async fn item_for_user(
     {
         if let Some(device_profile) = persisted_device_profile.as_ref() {
             let ranking = SourceRankingContext {
+                permissions: ranking_ctx.permissions,
                 mode: server_config
                     .sort_media_sources
                     .unwrap_or_default(),
@@ -6046,6 +6068,73 @@ mod tests {
             .await
             .json();
         assert_eq!(detail["Name"], "Spirited Away");
+    }
+
+    #[tokio::test]
+    async fn translated_reader_can_filter_items_by_genre_name() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let db = &guard
+            .0
+            .db;
+        let user_id = get_user_id(
+            &server,
+            auth.to_str()
+                .unwrap(),
+        )
+        .await;
+        add_reader(db, "es").await;
+
+        let movie = insert_media(db, "Heat", db::MediaKind::Movie, "tt0113277").await;
+        sqlx::query("UPDATE media SET digital_released_at = released_at WHERE id = ?")
+            .bind(movie.id)
+            .execute(db)
+            .await
+            .unwrap();
+        add_genre(db, movie.id, "Action").await;
+        let es: remux_sdks::remux::MetadataLanguage = "es"
+            .parse()
+            .unwrap();
+        let genre_id =
+            crate::common::stable_media_uuid(&db::MediaKind::Genre, "action");
+        db::MediaTranslation::upsert_provider(
+            db,
+            &[(
+                genre_id,
+                db::TranslatedText {
+                    language: es,
+                    title: Some("Acción".into()),
+                    description: None,
+                    primary_image: None,
+                },
+            )],
+        )
+        .await
+        .unwrap();
+        server
+            .post(&format!("/users/{user_id}/configuration"))
+            .add_header(http::header::AUTHORIZATION, auth.clone())
+            .json(&serde_json::json!({ "remux": { "metadata_language": "es" } }))
+            .await;
+
+        for genre in ["Acción", "Action"] {
+            let res = server
+                .get("/items")
+                .add_header(http::header::AUTHORIZATION, auth.clone())
+                .add_query_param("Genres", genre)
+                .add_query_param("IncludeItemTypes", "Movie")
+                .add_query_param("Recursive", "true")
+                .await;
+            res.assert_status_ok();
+            let body: serde_json::Value = res.json();
+            let names: Vec<&str> = body["Items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|i| i["Name"].as_str())
+                .collect();
+            assert_eq!(names, vec!["Heat"], "{genre}");
+        }
     }
 
     #[tokio::test]

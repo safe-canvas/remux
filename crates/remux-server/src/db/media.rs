@@ -1662,6 +1662,13 @@ impl ExternalIds {
     }
 }
 
+/// The seeded playlist that holds the requesting user's watchlist (migration
+/// `202612080001_add_watchlist_playlist`). It stores no items: like a smart
+/// collection its smart filter lists them, and adding or removing one sets or
+/// clears the user's watchlist mark.
+pub const WATCHLIST_PLAYLIST_ID: Uuid =
+    Uuid::from_u128(0xa1b2c3d4_0000_4000_8000_000000000005);
+
 /// Update a playlist's `collection_media_kind` based on its first item's kind.
 /// Called after items are added or removed so the playlist's `MediaType` stays accurate.
 pub async fn sync_playlist_media_kind(db: &SqlitePool, playlist_id: &Uuid) {
@@ -6707,10 +6714,14 @@ impl Media {
                 }
             }
 
-            // For playlists: count items via media_relations
+            // For playlists: count items via media_relations. A smart one (the
+            // watchlist playlist) stores none and is counted by its filter below.
             let playlist_ids: Vec<Uuid> = records
                 .iter()
-                .filter(|m| m.kind == MediaKind::Playlist)
+                .filter(|m| {
+                    m.kind == MediaKind::Playlist
+                        && !matches!(m.collection_kind, Some(CollectionKind::Smart))
+                })
                 .map(|m| m.id)
                 .collect();
             if !playlist_ids.is_empty() {
@@ -6751,7 +6762,7 @@ impl Media {
                             cc_map.insert(pid, cnt);
                         }
                         for media in &mut records {
-                            if media.kind == MediaKind::Playlist {
+                            if playlist_ids.contains(&media.id) {
                                 media.child_count = Some(
                                     *cc_map
                                         .get(&media.id)
@@ -6776,7 +6787,7 @@ impl Media {
             )> = records
                 .iter()
                 .filter(|m| {
-                    m.kind == MediaKind::Collection
+                    matches!(m.kind, MediaKind::Collection | MediaKind::Playlist)
                         && matches!(m.collection_kind, Some(CollectionKind::Smart))
                 })
                 .map(|m| {
@@ -7837,7 +7848,7 @@ impl Media {
                         for n in names {
                             sep.push_bind(n);
                         }
-                        qb.push(")");
+                        qb.push("))");
                     }
                     qb.push(")");
                     let rows = qb
@@ -11632,8 +11643,11 @@ fn push_attribute_matches<'a>(
         qb.push(for_you_people_role_sql());
         qb.push(")");
     }
+    // Checked per candidate: an uncorrelated `m.id IN (SELECT media.id ...)`
+    // lists every row of the library the policy allows into a temp b-tree
+    // first, on each ranking query.
     if let Some(restrictions) = restrictions {
-        qb.push(" AND m.id IN (SELECT media.id FROM media WHERE 1=1");
+        qb.push(" AND EXISTS (SELECT 1 FROM media WHERE media.id = m.id");
         push_policy_conditions(qb, restrictions);
         qb.push(")");
     }
@@ -18620,6 +18634,99 @@ mod tests {
         assert!(
             plan.iter()
                 .any(|d| d.contains("idx_media_relations_right_left")),
+            "{plan:?}"
+        );
+    }
+
+    /// The policy is checked per ranked candidate, with the same result as
+    /// listing every title it allows: a policy that restricts nothing ranks
+    /// like no policy, a rating limit drops only the titles above it, and the
+    /// plan never scans the whole library for the allowed ids.
+    #[tokio::test]
+    async fn ranking_checks_the_policy_per_candidate() {
+        use remux_sdks::remux::ForYouDimension as D;
+        let (_server, guard) = crate::integration_test::new_test_server()
+            .await
+            .unwrap();
+        let db = &guard
+            .0
+            .db;
+        let (uid, ids) = for_you_library(db).await;
+        let mut close = media_row(MediaKind::Movie, "Close Match", "tt7774099");
+        close.certification_age = Some(18);
+        close.rating_audience = Some(9.0);
+        close
+            .save(db)
+            .await
+            .unwrap();
+        MediaRelation::upsert(
+            db,
+            &[MediaRelation {
+                left_media_id: close.id,
+                right_media_id: ids["Scribe"],
+                role: Some(RelationRole::Writer),
+                ..Default::default()
+            }],
+        )
+        .await
+        .unwrap();
+        let weights = [(D::Writer, ids["Scribe"], 1.0)];
+        let rank = |restrictions: Option<MediaFilter>| async move {
+            rank_by_attributes(
+                db,
+                "movie",
+                &weights,
+                1,
+                &[],
+                false,
+                &uid,
+                restrictions.as_ref(),
+                usize::MAX,
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id)
+            .collect::<Vec<_>>()
+        };
+        let all = rank(None).await;
+        assert_eq!(all.first(), Some(&close.id), "{all:?}");
+        assert!(all.len() > 1, "{all:?}");
+        assert_eq!(rank(Some(MediaFilter::default())).await, all);
+        let rated = MediaFilter {
+            max_parental_rating: Some(12),
+            ..Default::default()
+        };
+        let expected: Vec<_> = all
+            .iter()
+            .copied()
+            .filter(|id| *id != close.id)
+            .collect();
+        assert_eq!(rank(Some(rated.clone())).await, expected);
+
+        let mut qb = sqlx::QueryBuilder::new("EXPLAIN QUERY PLAN SELECT h.id");
+        push_attribute_matches(
+            &mut qb,
+            "movie",
+            &weights,
+            1,
+            &[],
+            false,
+            &uid,
+            Some(&rated),
+        );
+        let plan: Vec<String> = qb
+            .build()
+            .fetch_all(db)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get::<String, _>("detail"))
+            .collect();
+        assert!(
+            !plan
+                .iter()
+                .any(|d| d.starts_with("SCAN media")),
             "{plan:?}"
         );
     }
