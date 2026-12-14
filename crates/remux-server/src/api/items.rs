@@ -1614,11 +1614,13 @@ pub async fn items_flat(
     State(state): State<AppState>,
     session: auth::AuthSession,
     auth::TargetUser(user): auth::TargetUser,
-    Query(mut q): Query<api::GetItemsQuery>,
+    Query(latest): Query<api::ItemsLatestQuery>,
 ) -> Result<impl IntoResponse> {
-    // Jellyfin ignores the MediaTypes query parameter for this request.
-    // Without this, supplying a value (e.g. Video) would exclude Series collections.
-    q.media_types = None;
+    let explicit_played = latest.is_played;
+    let mut q = api::GetItemsQuery::from(latest);
+    // Jellyfin's GetLatestMedia defaults Limit to 20 when omitted.
+    q.limit
+        .get_or_insert(20);
     let client = session
         .device
         .jellyfin_client();
@@ -1631,7 +1633,9 @@ pub async fn items_flat(
             if parent.id != parent_id {
                 q.parent_id = Some(parent.id);
             }
-            if parent.collection_latest_auto_unplayed == Some(true) {
+            if explicit_played.is_none()
+                && parent.collection_latest_auto_unplayed == Some(true)
+            {
                 let mut filters = q
                     .filters
                     .clone()
@@ -1899,6 +1903,12 @@ pub async fn refresh_item(
         .context_not_found("Parent item not found")?;
     }
 
+    let wants_meta_refresh =
+        q.metadata_refresh_mode == api::MetadataRefreshMode::FullRefresh;
+    let wants_image_refresh = q.image_refresh_mode
+        == api::ImageRefreshMode::FullRefresh
+        || q.replace_all_images;
+
     // new files
     if q.metadata_refresh_mode == api::MetadataRefreshMode::Default {
         // Invalidate the stream cache. The next request that hits this item
@@ -1916,13 +1926,43 @@ pub async fn refresh_item(
         if matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
             warm_providers_cache(&state.ctx, &media);
         }
-    } else if q.metadata_refresh_mode == api::MetadataRefreshMode::FullRefresh {
-        let force_refresh = q.replace_all_metadata;
-        state
+    }
+    if wants_meta_refresh || wants_image_refresh {
+        let force_refresh = wants_meta_refresh && q.replace_all_metadata;
+        let target_id = media.id;
+        let id_map = state
             .ctx
             .addons
             .process_meta_batch(vec![media], &state.ctx, force_refresh, None)
             .await?;
+        if wants_image_refresh {
+            let final_id = id_map
+                .get(&target_id)
+                .copied()
+                .unwrap_or(target_id);
+            let mut ids = vec![final_id];
+            if q.recursive {
+                let child_ids: Vec<Uuid> = sqlx::query_scalar(
+                    "SELECT id FROM media WHERE parent_id = ? OR grandparent_id = ?",
+                )
+                .bind(final_id)
+                .bind(final_id)
+                .fetch_all(
+                    &state
+                        .ctx
+                        .db,
+                )
+                .await?;
+                ids.extend(child_ids);
+            }
+            db::MediaImage::rotate_remote_ids(
+                &state
+                    .ctx
+                    .db,
+                &ids,
+            )
+            .await?;
+        }
     }
 
     state
@@ -9205,6 +9245,79 @@ mod tests {
         assert_eq!(items[0]["Name"], "Movie B");
     }
 
+    #[tokio::test]
+    async fn items_latest_defaults_limit_to_20_and_honors_is_played() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth_hdr = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let user: db::User = sqlx::query_as("SELECT * FROM users LIMIT 1")
+            .fetch_one(db)
+            .await
+            .unwrap();
+
+        let released = Utc::now().naive_utc() - chrono::Duration::days(30);
+        let mut movies = Vec::new();
+        for idx in 0..25 {
+            let imdb = format!("tt7700{idx:03}");
+            let mut m = db::Media {
+                title: format!("Latest Movie {idx}"),
+                kind: db::MediaKind::Movie,
+                digital_released_at: Some(released),
+                external_ids: db::ExternalIds {
+                    imdb: db::NonEmptyString::try_new(imdb).ok(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            m.save(db)
+                .await
+                .unwrap();
+            movies.push(m);
+        }
+        let mut ms = db::UserMediaState::get_or_new(db, &user, &movies[0])
+            .await
+            .unwrap();
+        ms.play_count = 1;
+        ms.save(db)
+            .await
+            .unwrap();
+
+        let default_resp = server
+            .get("/items/latest")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .await;
+        default_resp.assert_status_ok();
+        let default_items: Vec<serde_json::Value> = default_resp.json();
+        assert_eq!(
+            default_items.len(),
+            20,
+            "/items/latest must default Limit to 20 per Jellyfin spec"
+        );
+
+        let played_resp = server
+            .get("/items/latest?isPlayed=true")
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_hdr).unwrap(),
+            )
+            .await;
+        played_resp.assert_status_ok();
+        let played_items: Vec<serde_json::Value> = played_resp.json();
+        assert_eq!(played_items.len(), 1);
+        assert_eq!(
+            played_items[0]["Id"],
+            movies[0]
+                .id
+                .simple()
+                .to_string()
+        );
+    }
+
     // Regression: resolve_item's fast path handles Uuid aliases (store has alias→canonical Uuid).
     // This test covers the persist_from_store path where the store holds a db::Media object
     // (not yet a Uuid alias) — i.e. the very first time a Stremio addon series is browsed
@@ -12626,5 +12739,54 @@ mod remote_search_date_tests {
             "a stub has no date added, got {}",
             date_of("Heat Wave")
         );
+    }
+
+    #[tokio::test]
+    async fn refresh_item_replace_all_images_rotates_remote_image_tags() {
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let auth = HeaderValue::from_str(&auth_header_with_token(&token)).unwrap();
+        let movie = seed_movie(ctx).await;
+        db::MediaImage::sync_from_media(
+            &ctx.db,
+            movie.id,
+            &db::MediaImages {
+                primary: vec![db::MediaImage {
+                    id: uuid::Uuid::new_v4(),
+                    media_id: uuid::Uuid::nil(),
+                    image_type: db::ImageKind::Primary.to_string(),
+                    image_index: 0,
+                    path: "https://tmdb.org/poster.jpg".into(),
+                    width: None,
+                    height: None,
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let id_before = db::MediaImage::get_for_media(&ctx.db, &movie.id)
+            .await
+            .unwrap()
+            .get(db::ImageKind::Primary)
+            .unwrap()
+            .id;
+
+        server
+            .post(&format!("/items/{}/refresh", movie.id))
+            .add_header(http::header::AUTHORIZATION, auth)
+            .add_query_param("ReplaceAllImages", "true")
+            .await
+            .assert_status(http::StatusCode::NO_CONTENT);
+
+        let after = db::MediaImage::get_for_media(&ctx.db, &movie.id)
+            .await
+            .unwrap();
+        let img_after = after
+            .get(db::ImageKind::Primary)
+            .unwrap();
+        assert_eq!(img_after.path, "https://tmdb.org/poster.jpg");
+        assert_ne!(img_after.id, id_before);
     }
 }
