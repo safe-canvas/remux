@@ -651,14 +651,17 @@ fn raw_to_rule(field: &str, op: &str, value_str: &str) -> FilterRule {
             max_share: None,
             min_overlap: None,
             limit: None,
+            fill_with_genres: None,
         },
         "recent_seed" => FilterRule::RecentSeed {
             seed: parse_recent_seed_kind(value_str),
             index: None,
+            of_title: None,
             name: None,
             window_days: None,
             min_overlap: None,
             limit: None,
+            fill_with_partial_matches: None,
         },
         _ => FilterRule::Genre {
             op: set_op,
@@ -1279,7 +1282,22 @@ pub fn FilterRuleRow(
                         option { value: dv, selected: value_val == dv, "{dl}" }
                     }
                 }
-            } else if let FilterRule::RecentSeed { index, name, .. } = &rule {
+                if let FilterRule::ForYou { dimension: ForYouDimension::Mixed, fill_with_genres, .. } = &rule {
+                    select {
+                        class: "select-input",
+                        style: "flex:2 1 130px;min-width:130px",
+                        title: "When few titles share a person with what was watched, top the row up with titles in the same genres, after the person matches",
+                        value: if fill_with_genres.unwrap_or(false) { "true" } else { "false" },
+                        onchange: move |e| {
+                            if let Some(FilterRule::ForYou { fill_with_genres, .. }) = rules.write().get_mut(idx) {
+                                *fill_with_genres = (e.value() == "true").then_some(true);
+                            }
+                        },
+                        option { value: "false", selected: !fill_with_genres.unwrap_or(false), "Fill with genres: no" }
+                        option { value: "true", selected: fill_with_genres.unwrap_or(false), "Fill with genres: yes" }
+                    }
+                }
+            } else if let FilterRule::RecentSeed { index, of_title, name, .. } = &rule {
                 select {
                     class: "select-input",
                     style: "flex:2 1 130px;min-width:130px",
@@ -1298,13 +1316,29 @@ pub fn FilterRuleRow(
                     style: "flex:0 1 70px;min-width:60px",
                     r#type: "number",
                     min: "1",
-                    title: "Which seed, from 1",
+                    title: "Which seed, from 1 (with a play set: which of its people, in billing order)",
                     value: "{index.unwrap_or(1)}",
                     oninput: move |e| {
                         if let Some(FilterRule::RecentSeed { index, .. }) = rules.write().get_mut(idx) {
                             *index = e.value().parse().ok().filter(|n| *n > 1);
                         }
                     },
+                }
+                if value_val != "title" {
+                    input {
+                        class: "field-input",
+                        style: "flex:0 1 90px;min-width:80px",
+                        r#type: "number",
+                        min: "1",
+                        placeholder: "Of play",
+                        title: "Take the seed from this recent play, from 1 (empty: the whole recent taste)",
+                        value: "{of_title.map(|n| n.to_string()).unwrap_or_default()}",
+                        oninput: move |e| {
+                            if let Some(FilterRule::RecentSeed { of_title, .. }) = rules.write().get_mut(idx) {
+                                *of_title = e.value().parse().ok().filter(|n| *n >= 1);
+                            }
+                        },
+                    }
                 }
                 input {
                     class: "field-input",
@@ -1318,6 +1352,21 @@ pub fn FilterRuleRow(
                             *name = (!v.trim().is_empty()).then_some(v);
                         }
                     },
+                }
+                if let FilterRule::RecentSeed { seed: RecentSeedKind::Title, fill_with_partial_matches, .. } = &rule {
+                    select {
+                        class: "select-input",
+                        style: "flex:2 1 130px;min-width:130px",
+                        title: "When few titles share enough with the watched title, top the row up with titles sharing one attribute, after the full matches",
+                        value: if fill_with_partial_matches.unwrap_or(false) { "true" } else { "false" },
+                        onchange: move |e| {
+                            if let Some(FilterRule::RecentSeed { fill_with_partial_matches, .. }) = rules.write().get_mut(idx) {
+                                *fill_with_partial_matches = (e.value() == "true").then_some(true);
+                            }
+                        },
+                        option { value: "false", selected: !fill_with_partial_matches.unwrap_or(false), "Fill with partial matches: no" }
+                        option { value: "true", selected: fill_with_partial_matches.unwrap_or(false), "Fill with partial matches: yes" }
+                    }
                 }
             } else if let Some(field) = boolean_field {
                 select {
