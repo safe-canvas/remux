@@ -296,6 +296,9 @@ pub enum MediaKind {
     /// A trailer that plays from a direct URL, a child of the movie, series or
     /// episode it belongs to. Not a version of its parent (that is `Stream`).
     Trailer,
+    /// A finished live TV recording, which plays its own file. Its id is that
+    /// of its [`super::RecordingTimer`].
+    Recording,
 }
 
 impl MediaKind {
@@ -334,6 +337,7 @@ impl MediaKind {
                 | Self::Track
                 | Self::TvChannel
                 | Self::TvProgram
+                | Self::Recording
         )
     }
 }
@@ -452,6 +456,7 @@ impl Into<sdks::remux::MediaKind> for MediaKind {
             MediaKind::Subtitle => sdks::remux::MediaKind::Stream,
             MediaKind::Intro => sdks::remux::MediaKind::Stream,
             MediaKind::Trailer => sdks::remux::MediaKind::Stream,
+            MediaKind::Recording => sdks::remux::MediaKind::Recording,
         }
     }
 }
@@ -460,6 +465,7 @@ impl From<sdks::remux::MediaKind> for MediaKind {
     fn from(k: sdks::remux::MediaKind) -> Self {
         match k {
             sdks::remux::MediaKind::Movie => MediaKind::Movie,
+            sdks::remux::MediaKind::Recording => MediaKind::Recording,
             sdks::remux::MediaKind::Series => MediaKind::Series,
             sdks::remux::MediaKind::Mixed => MediaKind::Collection,
             sdks::remux::MediaKind::Season => MediaKind::Season,
@@ -564,6 +570,9 @@ pub enum CollectionMediaKind {
     Music,
     Collection,
     Playlist,
+    /// Live TV recordings: only the built-in library
+    /// ([`crate::services::recording::LIBRARY_ID`]).
+    Recording,
 }
 
 impl CollectionMediaKind {
@@ -579,6 +588,7 @@ impl CollectionMediaKind {
             }
             Self::Playlist => vec![MediaKind::Playlist],
             Self::Collection => vec![MediaKind::Collection],
+            Self::Recording => vec![MediaKind::Recording],
         }
     }
 }
@@ -4669,6 +4679,13 @@ impl Media {
             (kind.is_playable_leaf() || kind.is_folder())
                 && !kinds_are_container_only(std::slice::from_ref(kind))
         };
+        // A recording is as visible as the channel it is of.
+        let recordings: Vec<Uuid> = items
+            .iter()
+            .filter(|m| m.kind == MediaKind::Recording)
+            .map(|m| m.id)
+            .collect();
+        let channels = super::RecordingTimer::channels(db, &recordings).await?;
         // (item id, id of the title whose rating decides for it)
         let titles: Vec<(Uuid, Uuid)> = items
             .iter()
@@ -4676,6 +4693,12 @@ impl Media {
                 MediaKind::Stream => m
                     .parent_id
                     .map(|title| (m.id, title)),
+                MediaKind::Recording => Some((
+                    m.id,
+                    channels
+                        .get(&m.id)
+                        .map_or(m.id, |(channel_id, _)| *channel_id),
+                )),
                 _ if is_title(&m.kind) => Some((m.id, m.id)),
                 _ => None,
             })
@@ -5608,6 +5631,7 @@ impl Media {
             // Like Jellyfin's extras, a trailer is nobody's child and no
             // library item: it is only listed as its owner's local trailer.
             // Asked for by id it is found, so a client can open and play it.
+            // A recording is listed under Live TV and in its own library only.
             if filter
                 .kind
                 .as_ref()
@@ -5616,7 +5640,7 @@ impl Media {
                     .id
                     .is_none()
             {
-                qb.push(" AND kind != 'trailer'");
+                qb.push(" AND kind NOT IN ('trailer', 'recording')");
             }
             if let Some(kinds) = &filter.collection_media_kinds {
                 if kinds.is_empty() {
@@ -7003,7 +7027,11 @@ impl Media {
                             None => push_rules(),
                         }
                     }
-                    if let Some(pf) = child_policy_filter {
+                    // Who may see a recording depends on its channel, which the
+                    // rules can't tell from its own row. Counted below.
+                    let recordings =
+                        kinds.as_deref() == Some(&[MediaKind::Recording][..]);
+                    if let Some(pf) = child_policy_filter.filter(|_| !recordings) {
                         apply_policy_filter_rules(
                             &mut qb,
                             pf,
@@ -7045,6 +7073,22 @@ impl Media {
                         warn!("failed to batch child counts for smart collections: {e}")
                     }
                 }
+            }
+
+            // For a restricted user, only the recordings of channels they see.
+            if let Some(user_id) = filter.user_id
+                && let Some(library) = records
+                    .iter_mut()
+                    .find(|m| {
+                        m.collection_media_kind == Some(CollectionMediaKind::Recording)
+                    })
+                && let Some(user) = super::User::get_by_id(db, &user_id).await?
+                && user_policy_filter(&user).is_some()
+            {
+                let visible =
+                    Box::pin(super::RecordingTimer::visible_recordings(db, &user))
+                        .await?;
+                library.child_count = Some(visible.len() as i64);
             }
 
             // For series: populate recursive_item_count with total episode count

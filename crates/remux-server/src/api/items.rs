@@ -1,7 +1,9 @@
 use crate::{
     ids::{ItemId, StreamGroupId, UserId},
     services::{
-        MediaResolveService, StreamService, image::ImageService,
+        MediaResolveService, StreamService,
+        image::ImageService,
+        recording::{self, delete_recording},
         resolve::PlayableItemId,
     },
 };
@@ -62,14 +64,15 @@ pub fn serialize_item_list(
         .collect()
 }
 
-fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
+pub(super) fn apply_permissions(item: &mut api::BaseItemDto, user: &db::User) {
     item.can_delete = Some(
         db::Media::can_delete(user)
             && !matches!(
                 item.type_,
                 api::MediaType::TvChannel | api::MediaType::Program
             )
-            && !crate::api::playlists::WatchlistPlaylist::is(&item.id),
+            && !crate::api::playlists::WatchlistPlaylist::is(&item.id)
+            && item.id != recording::LIBRARY_ID,
     );
     let allow_download = user
         .policy
@@ -203,6 +206,7 @@ impl ItemsQueryResultBuilder {
             ItemsSource::Raw(media) => media
                 .into_iter()
                 .map(|m| {
+                    let is_recording = m.kind == db::MediaKind::Recording;
                     let mut dto = api::db_media_to_item_for_list(
                         m,
                         self.hide_sources,
@@ -211,6 +215,12 @@ impl ItemsQueryResultBuilder {
                     );
                     if self.apply_permissions {
                         apply_permissions(&mut dto, &self.user);
+                        if is_recording {
+                            dto.can_delete = Some(
+                                self.user
+                                    .can_manage_live_tv(),
+                            );
+                        }
                     }
                     dto
                 })
@@ -486,8 +496,22 @@ pub async fn get_items(
     state: AppState,
     user: &db::User,
     device: &auth::Device,
+    q: api::GetItemsQuery,
+    want_count: bool,
+) -> Result<ItemsQueryResultBuilder> {
+    // Boxed: the future is large, and callers nest it in their own.
+    Box::pin(query_items(state, user, device, q, want_count, false)).await
+}
+
+/// `latest` keeps a manual collection's recently added row sorted by date
+/// instead of by the collection's own order.
+async fn query_items(
+    state: AppState,
+    user: &db::User,
+    device: &auth::Device,
     mut q: api::GetItemsQuery,
     want_count: bool,
+    latest: bool,
 ) -> Result<ItemsQueryResultBuilder> {
     exclude_episodes_from_search(&mut q);
     // User data and user-state filters are always the listed user's.
@@ -585,6 +609,13 @@ pub async fn get_items(
                 }
             }
         }
+    }
+
+    if parent
+        .as_ref()
+        .is_some_and(|p| p.id == recording::LIBRARY_ID)
+    {
+        return recordings_library(&state, user, device, q).await;
     }
 
     let server_config = db::Settings::get_config_or_default(
@@ -1132,6 +1163,18 @@ pub async fn get_items(
 
             // Manual collections: use media_relations JOIN via the pre-fetched parent.
             if parent.collection_kind == Some(db::CollectionKind::Manual) {
+                // The collection's own order (a catalog's, when it mirrors
+                // one), unless the collection or the client chose another.
+                if !latest
+                    && parent
+                        .collection_default_sort
+                        .as_ref()
+                        .is_none_or(|s| s.is_empty())
+                    && client.is_default_sort(&q)
+                {
+                    q.sort_by = Some(vec![api::ItemSortBy::Default]);
+                    q.sort_order = Some(vec![api::SortOrder::Ascending]);
+                }
                 let result = db::Media::get_by_jellyfin_filter(
                     &state
                         .ctx
@@ -1457,6 +1500,90 @@ pub async fn get_items(
     .with_titles(remote_titles))
 }
 
+/// What `q` lists of the recordings library. Which recordings the user may see
+/// depends on their channels, so those are picked first and only then sorted,
+/// searched and paged like any other items.
+async fn recordings_library(
+    state: &AppState,
+    user: &db::User,
+    device: &auth::Device,
+    mut q: api::GetItemsQuery,
+) -> Result<ItemsQueryResultBuilder> {
+    let db = &state
+        .ctx
+        .db;
+    // Our item kinds don't tell a recorded film from another recording, so the
+    // types are matched as they are sent. A film is a video too: clients ask a
+    // library of videos for nothing else.
+    let include = q
+        .include_item_types
+        .take()
+        .filter(|types| !types.is_empty());
+    let exclude = q
+        .exclude_item_types
+        .take()
+        .unwrap_or_default();
+    let video = q
+        .media_types
+        .take()
+        .is_none_or(|types| types.is_empty() || types.contains(&api::MediaType::Video));
+    let wanted_ids = q
+        .ids
+        .take();
+    let ids: Vec<Uuid> = db::RecordingTimer::visible_recordings(db, user)
+        .await?
+        .into_iter()
+        .filter(|r| {
+            let sent_as = r.recording_type();
+            video
+                && include
+                    .as_ref()
+                    .is_none_or(|types| {
+                        types.contains(&sent_as)
+                            || types.contains(&api::MediaType::Video)
+                    })
+                && !exclude.contains(&sent_as)
+                && wanted_ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(&r.id))
+        })
+        .map(|r| r.id)
+        .collect();
+    let fields = q
+        .fields
+        .clone();
+    let (records, total) = if ids.is_empty() {
+        (Vec::new(), 0)
+    } else {
+        q.ids = Some(ids);
+        q.parent_id = None;
+        q.search_term = q
+            .search_term
+            .map(|term| {
+                term.trim_start_matches("local:")
+                    .to_string()
+            });
+        // Without the user: their policy has been applied above.
+        let result = db::Media::get_by_jellyfin_filter(
+            db,
+            &q,
+            q.enable_total_record_count
+                .unwrap_or(true),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        (result.records, result.total_count as i64)
+    };
+    Ok(
+        ItemsQueryResultBuilder::with_items(user, device, records, total)
+            .with_fields(fields),
+    )
+}
+
 /// The person whose titles `q` lists, when it is a plain filmography request:
 /// one person, and otherwise only the kinds, paging, sort and display
 /// options. Any other parameter is a filter remote titles can't answer, so
@@ -1698,16 +1825,23 @@ pub async fn items_flat(
         }]);
         q.sort_order = Some(vec![api::SortOrder::Descending]);
     }
-    let items = get_items(state.clone(), &user, &session.device, q, false)
-        .await?
-        .with_permissions()
-        .with_client_patches()
-        .build(
-            &state
-                .ctx
-                .db,
-        )
-        .await;
+    let items = Box::pin(query_items(
+        state.clone(),
+        &user,
+        &session.device,
+        q,
+        false,
+        true,
+    ))
+    .await?
+    .with_permissions()
+    .with_client_patches()
+    .build(
+        &state
+            .ctx
+            .db,
+    )
+    .await;
     Ok(Json(items.serialized_items()))
 }
 
@@ -1815,14 +1949,21 @@ pub async fn items_ancestors(
     ))
 }
 
-/// The seeded watchlist playlist is shared by every user, so it can't be deleted.
-fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
+/// The seeded watchlist playlist is shared by every user, and the recordings
+/// library would not come back, so neither can be deleted.
+fn refuse_built_in_delete(ids: &[Uuid]) -> Result<()> {
     if ids
         .iter()
         .any(crate::api::playlists::WatchlistPlaylist::is)
     {
         return Err(anyhow::anyhow!("The watchlist playlist can't be deleted")
             .context_forbidden("The watchlist playlist can't be deleted"));
+    }
+    if ids.contains(&recording::LIBRARY_ID) {
+        return Err(anyhow::anyhow!("The recordings library can't be deleted")
+            .context_forbidden(
+                "The recordings library can't be deleted, only hidden",
+            ));
     }
     Ok(())
 }
@@ -1831,10 +1972,27 @@ fn refuse_watchlist_delete(ids: &[Uuid]) -> Result<()> {
 #[delete("/items/{id}")]
 pub async fn delete_item(
     State(state): State<AppState>,
-    _session: auth::AdminSession,
+    session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
-    refuse_watchlist_delete(std::slice::from_ref(&id))?;
+    // Clients delete a recording like any other item, but it takes the live TV
+    // permission rather than an admin.
+    if session
+        .user
+        .can_manage_live_tv()
+        && delete_recording(&state.ctx, id)
+            .await
+            .context_internal("failed to delete the recording")?
+    {
+        return Ok(StatusCode::NO_CONTENT);
+    }
+    if !session
+        .user
+        .is_admin
+    {
+        return Err(anyhow::anyhow!("forbidden").context_forbidden("forbidden"));
+    }
+    refuse_built_in_delete(std::slice::from_ref(&id))?;
     db::Media::delete(
         &state
             .ctx
@@ -1869,7 +2027,13 @@ pub async fn delete_items(
     let ids: Vec<Uuid> = q
         .ids
         .to_vec();
-    refuse_watchlist_delete(&ids)?;
+    refuse_built_in_delete(&ids)?;
+    // Recordings also have a file. Deleting the rest skips those already gone.
+    for id in &ids {
+        delete_recording(&state.ctx, *id)
+            .await
+            .context_internal("failed to delete the recording")?;
+    }
     let deleted = db::Media::delete_many(
         &state
             .ctx
@@ -2853,9 +3017,13 @@ pub async fn item_for_user(
     } else {
         None
     };
-    // A stream or trailer plays its own URL, so it is its own source.
+    // A stream, trailer or recording plays its own URL or file, so it is its
+    // own source.
     if want_streams
-        && matches!(media.kind, db::MediaKind::Stream | db::MediaKind::Trailer)
+        && matches!(
+            media.kind,
+            db::MediaKind::Stream | db::MediaKind::Trailer | db::MediaKind::Recording
+        )
     {
         media.sources = Some(vec![media.clone()]);
     } else if want_streams
@@ -3539,6 +3707,21 @@ pub async fn item_for_user(
     }
 
     apply_permissions(&mut base_item, user);
+    if media.kind == db::MediaKind::Recording {
+        base_item.can_delete = Some(user.can_manage_live_tv());
+        if let Some((channel_id, name)) = db::RecordingTimer::channels(
+            &state
+                .ctx
+                .db,
+            &[media.id],
+        )
+        .await?
+        .remove(&media.id)
+        {
+            base_item.channel_id = Some(channel_id);
+            base_item.channel_name = Some(name);
+        }
+    }
     Ok(Some(base_item))
 }
 
@@ -3822,15 +4005,21 @@ pub async fn update_virtual_folder(
             .context_bad_request("Item is not a collection");
     }
 
-    let collection_media_kind = payload
+    let mut collection_media_kind = payload
         .collection_type
         .as_deref()
         .and_then(|s| parse_collection_type(s));
 
-    let collection_kind = payload
+    let mut collection_kind = payload
         .collection_kind
         .as_deref()
         .and_then(|s| db::CollectionKind::try_from(s).ok());
+
+    // What the recordings library holds is not a choice.
+    if media.id == recording::LIBRARY_ID {
+        collection_media_kind = media.collection_media_kind;
+        collection_kind = media.collection_kind;
+    }
 
     require_valid_group_kind(collection_media_kind.as_ref(), collection_kind.as_ref())?;
 
@@ -3883,6 +4072,7 @@ pub async fn delete_virtual_folder(
     .find(|m| m.title == q.name);
 
     let media = result.context_not_found("Collection not found")?;
+    refuse_built_in_delete(&[media.id])?;
 
     db::Media::delete(
         &state
@@ -4985,8 +5175,15 @@ pub async fn patch_item(
     State(state): State<AppState>,
     _session: auth::AdminSession,
     Path(id): Path<Uuid>,
-    Json(payload): Json<PatchItemRequest>,
+    Json(mut payload): Json<PatchItemRequest>,
 ) -> Result<StatusCode> {
+    // What the recordings library holds is not a choice. The dashboard sends
+    // these along with every edit.
+    if id == recording::LIBRARY_ID {
+        payload.collection_type = None;
+        payload.collection_kind = None;
+        payload.smart_filter = None;
+    }
     if payload.latest_auto_unplayed == Some(true)
         || payload.latest_sort_digital == Some(true)
     {
@@ -5375,16 +5572,16 @@ mod tests {
 
     #[test]
     fn batch_delete_refuses_the_watchlist_playlist() {
-        use super::refuse_watchlist_delete;
+        use super::refuse_built_in_delete;
         use axum::response::IntoResponse;
         let other = uuid::Uuid::new_v4();
-        assert!(refuse_watchlist_delete(&[other]).is_ok());
-        assert!(refuse_watchlist_delete(&[]).is_ok());
+        assert!(refuse_built_in_delete(&[other]).is_ok());
+        assert!(refuse_built_in_delete(&[]).is_ok());
         for ids in [
             vec![crate::db::WATCHLIST_PLAYLIST_ID],
             vec![other, crate::db::WATCHLIST_PLAYLIST_ID],
         ] {
-            let err = refuse_watchlist_delete(&ids).unwrap_err();
+            let err = refuse_built_in_delete(&ids).unwrap_err();
             assert_eq!(
                 err.into_response()
                     .status(),
@@ -12871,6 +13068,155 @@ mod tests {
         // A sort the user picked wins.
         assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
         assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
+
+    #[tokio::test]
+    async fn a_manual_collection_keeps_its_own_order() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+
+        // In the collection: Mike, Zulu, Alpha. That is neither the order by
+        // name nor the one by date added.
+        let now = Utc::now().naive_utc();
+        let mut ids = Vec::new();
+        for (title, imdb, days_ago) in [
+            ("Mike", "tt9300001", 1),
+            ("Zulu", "tt9300002", 3),
+            ("Alpha", "tt9300003", 2),
+        ] {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            // Movie lists leave out films without a digital release.
+            movie.released_at = Some(now - chrono::Duration::days(400));
+            movie.digital_released_at = movie.released_at;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            // Saving again keeps the date an item was first added.
+            sqlx::query("UPDATE media SET created_at = ? WHERE id = ?")
+                .bind(now - chrono::Duration::days(days_ago))
+                .bind(movie.id)
+                .execute(db)
+                .await
+                .unwrap();
+            ids.push(movie.id);
+        }
+        let mut collection = db::Media {
+            title: "Top Movies".to_string(),
+            kind: db::MediaKind::Collection,
+            collection_kind: Some(db::CollectionKind::Manual),
+            collection_media_kind: Some(db::CollectionMediaKind::Movie),
+            promoted: true,
+            created_at: now,
+            updated_at: now,
+            ..Default::default()
+        };
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        db::MediaRelation::replace_collection_items(db, &collection.id, &ids)
+            .await
+            .unwrap();
+
+        let collection_id = collection.id;
+        let names =
+            |path: &'static str, sort: &'static [(&'static str, &'static str)]| {
+                let mut request = server
+                    .get(path)
+                    .add_header(
+                        http::header::AUTHORIZATION,
+                        auth_header_with_token(&token),
+                    )
+                    .add_query_param("ParentId", collection_id.to_string());
+                for (key, value) in sort {
+                    request = request.add_query_param(key, value);
+                }
+                async move {
+                    let body: serde_json::Value = request
+                        .await
+                        .json();
+                    body.get("Items")
+                        .unwrap_or(&body)
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|item| {
+                            item["Name"]
+                                .as_str()
+                                .unwrap()
+                                .to_string()
+                        })
+                        .collect::<Vec<_>>()
+                }
+            };
+
+        let own = ["Mike", "Zulu", "Alpha"];
+        assert_eq!(names("/items", &[]).await, own);
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "SortName"), ("SortOrder", "Ascending")]
+            )
+            .await,
+            own
+        );
+        // A library page asks for all movies below it.
+        assert_eq!(
+            names(
+                "/items",
+                &[
+                    ("SortBy", "SortName,ProductionYear"),
+                    ("Recursive", "true"),
+                    ("IncludeItemTypes", "Movie"),
+                ]
+            )
+            .await,
+            own
+        );
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "DateCreated"), ("SortOrder", "Descending")]
+            )
+            .await,
+            own
+        );
+        // A sort the user picked wins.
+        assert_eq!(
+            names(
+                "/items",
+                &[
+                    ("SortBy", "PremiereDate,SortName"),
+                    ("SortOrder", "Ascending")
+                ]
+            )
+            .await,
+            ["Alpha", "Mike", "Zulu"]
+        );
+        assert_eq!(
+            names(
+                "/items",
+                &[("SortBy", "SortName"), ("SortOrder", "Descending")]
+            )
+            .await,
+            ["Zulu", "Mike", "Alpha"]
+        );
+        // The recently added row stays newest first.
+        assert_eq!(names("/items/latest", &[]).await, ["Mike", "Alpha", "Zulu"]);
+
+        // A default sort set on the collection still comes first.
+        collection.collection_default_sort =
+            Some(vec![remux_sdks::remux::ItemSortBy::SortName]);
+        collection.collection_default_sort_order =
+            Some(vec![remux_sdks::remux::SortOrder::Descending]);
+        collection
+            .save(db)
+            .await
+            .unwrap();
+        assert_eq!(names("/items", &[]).await, ["Zulu", "Mike", "Alpha"]);
     }
 }
 
