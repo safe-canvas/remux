@@ -510,8 +510,8 @@ pub async fn get_items(
     Box::pin(query_items(state, user, device, q, want_count, false)).await
 }
 
-/// `latest` keeps a manual collection's recently added row sorted by date
-/// instead of by the collection's own order.
+/// `latest` leaves the sort of a manual collection's recently added row as it
+/// is, instead of putting it in the collection's own order.
 async fn query_items(
     state: AppState,
     user: &db::User,
@@ -1799,6 +1799,19 @@ pub async fn items_flat(
                             .clone();
                     }
                 }
+            }
+            // A catalog's order means something (trending, a top 100); when its
+            // titles were added here doesn't.
+            if q.sort_by
+                .is_none()
+                && parent.collection_kind == Some(db::CollectionKind::Manual)
+                && state
+                    .ctx
+                    .addons
+                    .syncs_collection(parent.id)
+            {
+                q.sort_by = Some(vec![api::ItemSortBy::Default]);
+                q.sort_order = Some(vec![api::SortOrder::Ascending]);
             }
         }
     }
@@ -3361,6 +3374,15 @@ pub async fn item_for_user(
         }]);
     }
 
+    // Per source, the downloaded subtitles listed at each index.
+    let mut listed_downloads: Vec<Vec<(i64, Uuid)>> = vec![
+        Vec::new();
+        base_item
+            .media_sources
+            .as_ref()
+            .map_or(0, Vec::len)
+    ];
+
     // Items detail never advertises embedded or add-on subtitle tracks.
     // Addon subtitle fetches are the slow part of building this response
     // (multi-second network round trips per addon), and which embedded ones
@@ -3390,6 +3412,14 @@ pub async fn item_for_user(
                 .fetch_local_subtitles(&mut item, &state.ctx, Some(user.id))
                 .await
         };
+        let downloads = crate::downloaded_subtitles::read(
+            &state
+                .ctx
+                .config
+                .data_dir,
+            media.id,
+        )
+        .await;
         if let Some(ref mut sources) = base_item.media_sources {
             for (i, source) in sources
                 .iter_mut()
@@ -3400,27 +3430,50 @@ pub async fn item_for_user(
                     .media_streams
                     .retain(|s| s.type_ != api::MediaStreamType::Subtitle);
                 source.default_subtitle_stream_index = None;
-                let (Some(start), Some(row)) = (sidecar_start, rows.get(i)) else {
+                let Some(row) = rows.get(i) else {
                     continue;
                 };
-                let sidecars = crate::api::subtitles::local_sidecars(
-                    &local_subtitles,
-                    row.stream_info
-                        .as_ref()
-                        .and_then(|info| {
-                            info.filename
-                                .as_deref()
-                        }),
-                );
-                crate::api::subtitles::push_local_sidecars(
+                let source_filename = row
+                    .stream_info
+                    .as_ref()
+                    .and_then(|info| {
+                        info.filename
+                            .as_deref()
+                    });
+                let mut downloaded_start = crate::downloaded_subtitles::UNPROBED_START;
+                if let Some(start) = sidecar_start {
+                    let sidecars = crate::api::subtitles::local_sidecars(
+                        &local_subtitles,
+                        source_filename,
+                    );
+                    crate::api::subtitles::push_local_sidecars(
+                        source,
+                        start,
+                        &sidecars,
+                        media.id,
+                        device
+                            .access_token
+                            .expose(),
+                    );
+                    downloaded_start = start + sidecars.len() as i64;
+                }
+                let downloaded = downloads.for_release(source_filename);
+                crate::api::subtitles::push_downloaded_subtitles(
                     source,
-                    start,
-                    &sidecars,
+                    downloaded_start,
+                    &downloaded,
                     media.id,
                     device
                         .access_token
                         .expose(),
                 );
+                listed_downloads[i] = (downloaded_start..)
+                    .zip(
+                        downloaded
+                            .iter()
+                            .map(|d| d.id),
+                    )
+                    .collect();
             }
         }
     }
@@ -3590,6 +3643,36 @@ pub async fn item_for_user(
     };
     if let Some(version) = version {
         base_item.id = version;
+    }
+
+    // An app deletes a subtitle by an index of the item or source it was
+    // shown. Those differ per source, so each is kept under its own final id,
+    // the item's (its first source's) last. Empty lists replace stale ones.
+    if want_streams {
+        let source_ids: Vec<_> = base_item
+            .media_sources
+            .iter()
+            .flatten()
+            .map(|s| s.id)
+            .collect();
+        let first = listed_downloads
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        for (id, listed) in source_ids
+            .into_iter()
+            .zip(listed_downloads)
+            .chain([(base_item.id, first)])
+        {
+            state
+                .ctx
+                .store
+                .save(
+                    crate::store_keys::listed_downloads(&device.id, id),
+                    listed,
+                    std::time::Duration::from_secs(6 * 3600),
+                );
+        }
     }
 
     // For tracks, wrap the Source row(s) as HLS-transcoded MediaSources.
@@ -5444,18 +5527,29 @@ fn segments_to_dtos(
         .collect()
 }
 
-/// The release whose segments `/MediaSegments` answers with for `item_id`:
+/// The release whose segments `/MediaSegments` answers with for `item_id`: the
+/// one PlaybackInfo gave this device for `requested`, when that names a version
+/// rather than the item (a session can still be on the version before it); else
 /// the one this user's playback session for the item is playing (this
 /// device's first), as `StreamService::played_release` finds it, which covers
 /// auto-play and a fallback to another release; else the release PlaybackInfo
-/// last gave this device for it (`device_stream`). `None` when neither is
+/// last gave this device for it (`device_release`), as a client can ask before
+/// it reports the play. `None` when neither is
 /// known, or the session only names the item itself.
 fn segment_release(
     ctx: &crate::AppContext,
     device_id: &str,
     user_id: Uuid,
     item_id: Uuid,
+    requested: Uuid,
 ) -> Option<Uuid> {
+    if requested != item_id
+        && let Some(release) = StreamService::device_selected_stream_for(
+            ctx, device_id, item_id, requested,
+        )
+    {
+        return Some(release);
+    }
     ctx.sessions
         .get_all()
         .into_iter()
@@ -5475,7 +5569,7 @@ fn segment_release(
         .filter(|release| *release != item_id)
         .or_else(|| {
             ctx.store
-                .get::<Uuid>(crate::store_keys::device_stream(item_id, device_id))
+                .get::<Uuid>(crate::store_keys::device_release(item_id, device_id))
                 .map(|id| *id)
         })
 }
@@ -5527,6 +5621,7 @@ pub async fn media_segments(
             .user
             .id,
         media.id,
+        requested,
     );
     let segs = state
         .ctx
@@ -5549,8 +5644,8 @@ mod tests {
     use std::collections::HashMap;
 
     /// Segments follow the release being played: auto-play (the session
-    /// names the item, PlaybackInfo's pick is kept per session), a version the
-    /// device chose (`device_stream`), and nothing known.
+    /// names the item, PlaybackInfo's pick is kept per session), a release
+    /// PlaybackInfo gave the device before any session, and nothing known.
     #[tokio::test]
     async fn segments_come_from_the_release_being_played() {
         use crate::playback_session::PlaybackSession;
@@ -5564,12 +5659,15 @@ mod tests {
         let day = std::time::Duration::from_secs(24 * 3600);
 
         // Nothing known: the title's segments, as before.
-        assert_eq!(super::segment_release(ctx, "tv", user, film), None);
+        assert_eq!(super::segment_release(ctx, "tv", user, film, film), None);
 
-        // A version the device chose, with no session playing.
+        // PlaybackInfo has answered, with no play reported yet.
         ctx.store
-            .save(crate::store_keys::device_stream(film, "tv"), chosen, day);
-        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(chosen));
+            .save(crate::store_keys::device_release(film, "tv"), chosen, day);
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, film),
+            Some(chosen)
+        );
 
         // Auto-play: the session reports the item as its source, and
         // PlaybackInfo's pick for that session is the release playing.
@@ -5581,7 +5679,7 @@ mod tests {
             .insert(playing)
             .await;
         assert_eq!(
-            super::segment_release(ctx, "tv", user, film),
+            super::segment_release(ctx, "tv", user, film, film),
             Some(chosen),
             "a session that only names the item falls back to the device's release"
         );
@@ -5591,17 +5689,83 @@ mod tests {
                 picked,
                 day,
             );
-        assert_eq!(super::segment_release(ctx, "tv", user, film), Some(picked));
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, film),
+            Some(picked)
+        );
 
         // The same user on another device, and another user, for the item.
         assert_eq!(
-            super::segment_release(ctx, "phone", user, film),
+            super::segment_release(ctx, "phone", user, film, film),
             Some(picked)
         );
         assert_eq!(
-            super::segment_release(ctx, "phone", Uuid::new_v4(), film),
+            super::segment_release(ctx, "phone", Uuid::new_v4(), film, film),
             None
         );
+
+        // Switching version mid-play: the session is still on the old one.
+        let (version, switched) = (Uuid::new_v4(), Uuid::new_v4());
+        crate::services::StreamService::save_device_selection(
+            ctx, "tv", film, version, switched,
+        );
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, version),
+            Some(switched)
+        );
+        // A version this device wasn't given: what is playing.
+        assert_eq!(
+            super::segment_release(ctx, "tv", user, film, Uuid::new_v4()),
+            Some(picked)
+        );
+    }
+
+    /// Clients ask for segments before they report the play, so what
+    /// PlaybackInfo picked has to be enough, also when it picked by itself.
+    #[tokio::test]
+    async fn segments_know_the_release_before_the_play_is_reported() {
+        use crate::integration_test::{
+            authenticated_server, insert_test_source, seed_movie,
+        };
+        use crate::services::{StreamService, StreamServiceConfig};
+        use uuid::Uuid;
+        let (_server, guard, _token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let user = Uuid::new_v4();
+        let film = seed_movie(ctx)
+            .await
+            .id;
+        let first = insert_test_source(ctx)
+            .await
+            .id;
+        let second = insert_test_source(ctx)
+            .await
+            .id;
+        let answer = |requested: Option<Uuid>, release: Uuid| {
+            StreamService::new(StreamServiceConfig {
+                ctx: ctx.clone(),
+                item_id: film,
+                requested_id: requested,
+                show_ungrouped: true,
+                stream_filter: None,
+                user_id: None,
+            })
+            .save_selected_stream(
+                "psid",
+                "tv",
+                requested.is_some(),
+                release,
+                release,
+            );
+        };
+        let release = || super::segment_release(ctx, "tv", user, film, film);
+        // Auto-play, then a version by its id, then auto-play again.
+        answer(None, first);
+        assert_eq!(release(), Some(first));
+        answer(Some(second), second);
+        assert_eq!(release(), Some(second));
+        answer(None, first);
+        assert_eq!(release(), Some(first));
     }
 
     #[test]
@@ -13300,6 +13464,134 @@ mod tests {
         // A sort the user picked wins.
         assert_eq!(names("DateCreated,SortName").await, ["Alpha", "Zulu"]);
         assert_eq!(names("PremiereDate,SortName").await, ["Alpha", "Zulu"]);
+    }
+
+    #[tokio::test]
+    async fn latest_of_a_catalogs_collection_follows_the_catalog() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+
+        let now = Utc::now().naive_utc();
+        let mut addon = crate::addons::addon::Addon {
+            id: uuid::Uuid::new_v4(),
+            name: "Lists".into(),
+            preset: crate::addons::AddonPresetRef {
+                kind: "stremio".into(),
+                config: serde_json::json!({}).into(),
+            },
+            resources: vec![],
+            types: None,
+            enabled: true,
+            priority: 0,
+            created_at: now,
+            updated_at: now,
+            system: false,
+            is_default: true,
+            http_redirect_stream: false,
+            subtitle_extraction: false,
+            probe_on_scan: false,
+            service_filter: vec![],
+        };
+        let catalog_id = uuid::Uuid::new_v5(&addon.id, b"trending");
+        // The catalog's order, which is not the one by date added.
+        let mut members = Vec::new();
+        for (weight, (title, imdb, days_ago)) in [
+            ("Mike", "tt9400001", 2),
+            ("Zulu", "tt9400002", 3),
+            ("Alpha", "tt9400003", 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            movie.released_at = Some(now - chrono::Duration::days(400));
+            movie.digital_released_at = movie.released_at;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            sqlx::query("UPDATE media SET created_at = ? WHERE id = ?")
+                .bind(now - chrono::Duration::days(days_ago))
+                .bind(movie.id)
+                .execute(db)
+                .await
+                .unwrap();
+            members.push(db::MediaRelation {
+                left_media_id: catalog_id,
+                right_media_id: movie.id,
+                weight: Some(weight as i64),
+                role: Some(db::RelationRole::Catalog),
+                ..Default::default()
+            });
+        }
+        db::MediaRelation::upsert(db, &members)
+            .await
+            .unwrap();
+        crate::tasks::catalog_import_shared::sync_catalog_collection(
+            db,
+            &crate::addons::ResolvedCatalog {
+                provider_catalog_id: "trending".into(),
+                catalog_id: "addon:test:trending".into(),
+                collection_id: catalog_id,
+                name: "Trending Movies".into(),
+                media_kind: Some(db::MediaKind::Movie),
+                collection_media_kind: Some(db::CollectionMediaKind::Movie),
+                enabled: true,
+                max_items: None,
+                tags: vec![],
+                collection: true,
+                window: None,
+            },
+        )
+        .await
+        .unwrap();
+        let id =
+            crate::tasks::catalog_import_shared::catalog_collection_id(&catalog_id);
+
+        // Installs the addon with "Collection" on or off for this catalog.
+        let mut set_synced = |collection: bool| {
+            addon.set_catalog_states(HashMap::from([(
+                "trending".to_string(),
+                crate::addons::CatalogState {
+                    enabled: true,
+                    collection,
+                    ..Default::default()
+                },
+            )]));
+            guard
+                .0
+                .addons
+                .replace_runtimes_for_test(vec![crate::addons::AddonRuntime {
+                    row: addon.clone(),
+                    caps: Default::default(),
+                }]);
+        };
+        let names = || async {
+            let body: serde_json::Value = server
+                .get("/items/latest")
+                .add_header(http::header::AUTHORIZATION, auth_header_with_token(&token))
+                .add_query_param("ParentId", id.to_string())
+                .await
+                .json();
+            body.as_array()
+                .unwrap()
+                .iter()
+                .map(|item| {
+                    item["Name"]
+                        .as_str()
+                        .unwrap()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        set_synced(true);
+        assert_eq!(names().await, ["Mike", "Zulu", "Alpha"]);
+        // No longer synced, it is a collection like any other: newest first.
+        set_synced(false);
+        assert_eq!(names().await, ["Alpha", "Mike", "Zulu"]);
     }
 
     #[tokio::test]

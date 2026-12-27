@@ -110,6 +110,16 @@ impl User {
                 .is_some_and(|p| p.enable_live_tv_management)
     }
 
+    /// Whether this user may search for subtitles and save one for everyone
+    /// (`Policy.EnableSubtitleManagement`). Admins always may.
+    pub fn can_manage_subtitles(&self) -> bool {
+        self.is_admin
+            || self
+                .policy
+                .as_ref()
+                .is_some_and(|p| p.enable_subtitle_management)
+    }
+
     pub async fn save(&mut self, db: &SqlitePool) -> Result<()> {
         sqlx::query(
             r#"
@@ -724,6 +734,24 @@ impl UserMediaState {
         for row in moved {
             let (user_id, new_id) = (row.user_id, row.media_id);
             Self::merge_rows_in(conn, user_id, row, new_id).await?;
+        }
+        Ok(())
+    }
+
+    /// Moves every user's state of `old_id` to `new_id`, another row of the
+    /// same title, combined with the state a user already has there.
+    pub async fn move_to_duplicate(
+        conn: &mut sqlx::SqliteConnection,
+        old_id: Uuid,
+        new_id: Uuid,
+    ) -> Result<()> {
+        let rows: Vec<Self> =
+            sqlx::query_as("SELECT * FROM user_media_state WHERE media_id = ?")
+                .bind(old_id)
+                .fetch_all(&mut *conn)
+                .await?;
+        for row in rows {
+            Self::merge_rows_in(conn, row.user_id, row, new_id).await?;
         }
         Ok(())
     }

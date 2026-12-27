@@ -14,6 +14,7 @@ pub mod media_tracker;
 pub mod opendal;
 pub mod probe;
 pub mod stremio;
+pub mod theintrodb;
 pub mod tmdb;
 pub mod torznab;
 pub mod trakt;
@@ -40,6 +41,7 @@ use crate::{
     common::{ItemProgress, ProgressReporter},
     db, sdks,
     services::MediaResolveService,
+    tasks::catalog_import_shared::catalog_collection_id,
 };
 pub use addon::{Addon, CatalogState, set_user_addon_override, user_addon_override};
 use remux_sdks::remuxdb;
@@ -665,8 +667,11 @@ pub(crate) fn season_title(idx: i64) -> String {
 }
 
 pub(crate) fn apply_title_format(media: &mut db::Media) {
+    // A local-only season's name comes from its sidecars (the local addon
+    // supplies the default name when they have none).
     if media.kind == db::MediaKind::Season
         && !media.is_field_locked(&db::MetadataField::Name)
+        && !opendal::is_local_only(media)
     {
         media.title = season_title(
             media
@@ -2337,6 +2342,28 @@ impl AddonService {
             .cloned()
     }
 
+    /// Whether `collection_id` is the manual collection an addon keeps in sync
+    /// with one of its catalogs.
+    pub fn syncs_collection(&self, collection_id: Uuid) -> bool {
+        self.inner
+            .load()
+            .iter()
+            .any(|r| {
+                r.row
+                    .catalog_states()
+                    .iter()
+                    .filter(|(_, state)| state.collection)
+                    .any(|(provider_catalog_id, _)| {
+                        let catalog = Uuid::new_v5(
+                            &r.row
+                                .id,
+                            provider_catalog_id.as_bytes(),
+                        );
+                        catalog_collection_id(&catalog) == collection_id
+                    })
+            })
+    }
+
     /// The addons with catalogs that have Catalog ticked.
     pub fn catalog_addons(&self) -> Vec<AddonRuntime> {
         self.inner
@@ -4005,6 +4032,22 @@ impl AddonService {
         background: bool,
         user_id: Option<Uuid>,
     ) -> Vec<SubtitleInfo> {
+        self.fetch_named_subtitles(media, query, ctx, background, user_id)
+            .await
+            .into_iter()
+            .map(|(_, sub)| sub)
+            .collect()
+    }
+
+    /// [`Self::fetch_subtitles`], each with the name of the addon it is from.
+    pub async fn fetch_named_subtitles(
+        &self,
+        media: &mut db::Media,
+        query: &SubtitleQuery,
+        ctx: &AppContext,
+        background: bool,
+        user_id: Option<Uuid>,
+    ) -> Vec<(String, SubtitleInfo)> {
         const SUBTITLES_TTL: Duration = Duration::from_secs(5 * 60);
         const SUBTITLE_ADDON_TIMEOUT: Duration = Duration::from_secs(5);
         static SUBTITLE_LOCKS: KeyedLock<String> = KeyedLock::new();
@@ -4026,7 +4069,7 @@ impl AddonService {
         );
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -4038,7 +4081,7 @@ impl AddonService {
         // populated the cache while this one was waiting.
         if let Some(cached) = ctx
             .store
-            .get::<Vec<SubtitleInfo>>(&cache_key)
+            .get::<Vec<(String, SubtitleInfo)>>(&cache_key)
         {
             return (*cached).clone();
         }
@@ -4075,7 +4118,17 @@ impl AddonService {
             match result {
                 Ok(Ok(s)) => {
                     debug!(addon = %r.row.name, count = s.len(), "subtitle addon returned results");
-                    subs.extend(s);
+                    subs.extend(
+                        s.into_iter()
+                            .map(|sub| {
+                                (
+                                    r.row
+                                        .name
+                                        .clone(),
+                                    sub,
+                                )
+                            }),
+                    );
                 }
                 Ok(Err(e)) => {
                     warn!(addon = %r.row.name, error = %e, "subtitle addon failed")
@@ -5658,6 +5711,46 @@ mod tests {
         };
         apply_title_format(&mut media);
         assert_eq!(media.title, "Tumbleton");
+    }
+
+    #[test]
+    fn apply_title_format_names_a_provider_season_by_number() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "Series 2: The Return".into(),
+            idx: Some(2),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    tmdb: Some(1399),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "Season 2");
+    }
+
+    #[test]
+    fn apply_title_format_keeps_a_local_season_name() {
+        let mut media = db::Media {
+            kind: db::MediaKind::Season,
+            title: "The Beginning".into(),
+            idx: Some(1),
+            grandparent: Some(std::sync::Arc::new(db::Media {
+                kind: db::MediaKind::Series,
+                external_ids: db::ExternalIds {
+                    custom_stremio_id: Some("opendal:addon:series:/Show".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        apply_title_format(&mut media);
+        assert_eq!(media.title, "The Beginning");
     }
 
     #[test]
