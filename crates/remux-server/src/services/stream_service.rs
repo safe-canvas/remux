@@ -518,13 +518,19 @@ impl StreamService {
                 .ctx
                 .store,
         );
-        let groups = db::StreamGroup::list_enabled(
-            &self
-                .ctx
-                .db,
-        )
-        .await
-        .unwrap_or_default();
+        // The user's filter is for the same items as the groups.
+        let has_releases = db::StreamGroup::applies_to(&root_kind);
+        let groups = if has_releases {
+            db::StreamGroup::list_enabled(
+                &self
+                    .ctx
+                    .db,
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let user_filter = self
             .stream_filter
             .as_ref()
@@ -532,9 +538,7 @@ impl StreamService {
                 !sf.rules
                     .is_empty()
             })
-            .filter(|_| {
-                matches!(root_kind, db::MediaKind::Movie | db::MediaKind::Episode)
-            });
+            .filter(|_| has_releases);
         // What a listed group falls back to, from the same streams the list is
         // made of: a stream the user's filter removes is never probed either.
         self.group_pools = match user_filter {

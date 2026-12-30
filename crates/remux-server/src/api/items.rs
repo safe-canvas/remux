@@ -2205,7 +2205,10 @@ pub async fn items_filters2(
         &kinds,
     )
     .await?;
-    let tag_rows = sqlx::query("SELECT DISTINCT tag FROM media_tags ORDER BY tag")
+    let listed = crate::iptv::LISTED_TAG_SQL;
+    let tag_sql =
+        format!("SELECT DISTINCT tag FROM media_tags WHERE {listed} ORDER BY tag");
+    let tag_rows = sqlx::query(&tag_sql)
         .fetch_all(
             &state
                 .ctx
@@ -2241,26 +2244,18 @@ pub async fn items_tags(
     _session: auth::AuthSession,
     Query(q): Query<api::GetItemsQuery>,
 ) -> Result<impl IntoResponse> {
+    let listed = crate::iptv::LISTED_TAG_SQL;
     let tags: Vec<String> = match q
         .search_term
         .as_deref()
     {
         Some(s) if !s.is_empty() => {
             let pattern = format!("%{}%", s.to_lowercase());
-            sqlx::query(
-                "SELECT DISTINCT tag FROM media_tags WHERE lower(tag) LIKE ? ORDER BY tag LIMIT 25",
-            )
+            sqlx::query(&format!(
+                "SELECT DISTINCT tag FROM media_tags \
+                 WHERE lower(tag) LIKE ? AND {listed} ORDER BY tag LIMIT 25"
+            ))
             .bind(&pattern)
-            .fetch_all(&state.ctx.db)
-            .await?
-            .iter()
-            .map(|r| {
-                use sqlx::Row;
-                r.get::<String, _>(0)
-            })
-            .collect()
-        }
-        _ => sqlx::query("SELECT DISTINCT tag FROM media_tags ORDER BY tag LIMIT 50")
             .fetch_all(
                 &state
                     .ctx
@@ -2272,7 +2267,24 @@ pub async fn items_tags(
                 use sqlx::Row;
                 r.get::<String, _>(0)
             })
-            .collect(),
+            .collect()
+        }
+        _ => sqlx::query(&format!(
+            "SELECT DISTINCT tag FROM media_tags WHERE {listed} \
+             ORDER BY tag LIMIT 50"
+        ))
+        .fetch_all(
+            &state
+                .ctx
+                .db,
+        )
+        .await?
+        .iter()
+        .map(|r| {
+            use sqlx::Row;
+            r.get::<String, _>(0)
+        })
+        .collect(),
     };
     Ok(Json(tags))
 }
@@ -3229,8 +3241,8 @@ pub async fn item_for_user(
                     .db,
             )
             .await?;
-        // Best first before grouping, so a group's representative (its first
-        // match) is its best stream for this device.
+        // Stream groups and the user's stream filter are for films and episodes,
+        // here as in playback.
         let mut raw = raw;
         rank_item_sources(
             &state
@@ -3249,58 +3261,7 @@ pub async fn item_for_user(
             false,
         )
         .await;
-        let grouped = db::StreamGroup::filter_sources(
-            &state
-                .ctx
-                .db,
-            raw,
-            show_ungrouped,
-            list_grouped,
-        )
-        .await;
-        let filtered = if let Some(ref sf) = user_stream_filter {
-            db::apply_stream_filter(sf, grouped)
-        } else {
-            grouped
-        };
-        for source in &filtered {
-            if let Some(gid) = source.group_id {
-                StreamService::save_group_item(
-                    &state
-                        .ctx
-                        .store,
-                    UserId(user.id),
-                    StreamGroupId(gid),
-                    ItemId(media.id),
-                );
-            }
-        }
-        media.sources = Some(filtered);
-
-        if requested_group.is_none() {
-            if let Some(sources) = media
-                .sources
-                .as_mut()
-            {
-                rank_item_sources(
-                    &state
-                        .ctx
-                        .db,
-                    sources,
-                    ranking_ctx,
-                    &user_cfg,
-                    server_config
-                        .preferred_metadata_language
-                        .as_deref(),
-                    original_language.as_deref(),
-                    remembered_audio,
-                    remembered_subtitle,
-                    &remembered_languages,
-                    sort_groups,
-                )
-                .await;
-            }
-        }
+        media.sources = Some(raw);
 
         media
             .user_state(
@@ -5636,6 +5597,63 @@ pub async fn media_segments(
         "TotalRecordCount": count,
         "StartIndex": 0,
     })))
+}
+
+#[cfg(test)]
+mod tag_list_tests {
+    use crate::{
+        db,
+        integration_test::{auth_header_with_token, authenticated_server},
+    };
+    use axum::http::{HeaderValue, header::AUTHORIZATION};
+
+    /// Genres and sub-titles of guide programmes are kept as tags, but aren't
+    /// tags to pick from: a guide has thousands of them.
+    #[tokio::test]
+    async fn guide_genres_and_sub_titles_are_not_listed_as_tags() {
+        let (server, guard, token) = authenticated_server().await;
+        let db = &guard
+            .0
+            .db;
+        let mut programme = db::Media {
+            title: "Premier League".into(),
+            kind: db::MediaKind::TvProgram,
+            ..Default::default()
+        };
+        programme
+            .save(db)
+            .await
+            .unwrap();
+        for tag in [
+            "City walks".to_string(),
+            format!("{}City", crate::iptv::GENRE_TAG),
+            format!("{}Everton - Manchester City", crate::iptv::SUB_TITLE_TAG),
+        ] {
+            sqlx::query("INSERT INTO media_tags (media_id, tag) VALUES (?, ?)")
+                .bind(programme.id)
+                .bind(tag)
+                .execute(db)
+                .await
+                .unwrap();
+        }
+        let auth = auth_header_with_token(&token);
+        for (url, list) in [
+            ("/items/tags", ""),
+            ("/items/tags?searchTerm=city", ""),
+            ("/items/filters2", "/Tags"),
+        ] {
+            let body: serde_json::Value = server
+                .get(url)
+                .add_header(AUTHORIZATION, HeaderValue::from_str(&auth).unwrap())
+                .await
+                .json();
+            assert_eq!(
+                body.pointer(list),
+                Some(&serde_json::json!(["City walks"])),
+                "{url}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11518,6 +11536,69 @@ mod tests {
 
         resp.assert_status_ok();
         assert_api_keys_are_real(&resp.json::<serde_json::Value>(), &token);
+    }
+
+    /// Stream groups and a user's stream filter are for films and episodes. A
+    /// song plays without them, so its page lists its streams without them too.
+    #[tokio::test]
+    async fn a_song_lists_its_streams_whatever_the_stream_groups() {
+        use remux_sdks::remux::{
+            FilterMatchMode, SetOp, StreamFilter, StreamQuality, StreamRule,
+        };
+        let (server, guard, token) = authenticated_server().await;
+        let ctx = &guard.0;
+        let track = insert_test_source_of_kind(ctx, db::MediaKind::Track).await;
+        db::Media {
+            title: "Song.flac".to_string(),
+            kind: db::MediaKind::Stream,
+            parent_id: Some(track.id),
+            stream_info: Some(crate::stream::StreamInfo {
+                descriptor: crate::stream::StreamDescriptor::http(
+                    "http://127.0.0.1:1/song.flac",
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .save(&ctx.db)
+        .await
+        .unwrap();
+        db::StreamGroup::create(
+            &ctx.db,
+            "Blu-ray",
+            StreamFilter {
+                match_mode: FilterMatchMode::All,
+                rules: vec![StreamRule::Quality {
+                    op: SetOp::In,
+                    values: vec![StreamQuality::BluRay],
+                }],
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        let mut config = db::Settings::get_config_or_default(&ctx.db).await;
+        config.stream_groups_show_ungrouped = Some(false);
+        db::Settings::set_config(&ctx.db, &config)
+            .await
+            .unwrap();
+
+        let body: serde_json::Value = server
+            .get(&format!("/items/{}", track.id))
+            .add_header(
+                http::header::AUTHORIZATION,
+                HeaderValue::from_str(&auth_header_with_token(&token)).unwrap(),
+            )
+            .await
+            .json();
+        assert_eq!(
+            body["MediaSources"]
+                .as_array()
+                .map(Vec::len),
+            Some(1),
+            "{}",
+            body["MediaSources"]
+        );
     }
 
     /// A trailer opened by id is playable: it lists itself as its source, so
