@@ -5,6 +5,7 @@ use crate::{
         image::ImageService,
         recording::{self, delete_recording},
         resolve::PlayableItemId,
+        seek_previews,
     },
 };
 use axum::{
@@ -14,9 +15,8 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use http::StatusCode;
-use remux_macros::{delete, get, patch, post, query};
+use remux_macros::{delete, dto, get, patch, post, query};
 use remux_utils::merge_option;
-use serde::Deserialize;
 use std::collections::HashMap;
 
 use crate::db::title_search::{MatchTier, match_title};
@@ -252,6 +252,7 @@ impl ItemsQueryResultBuilder {
                     .clone();
             }
         }
+        seek_previews::announce(db, &mut items, fields).await;
         ItemsQueryResult {
             items,
             total_count: self.total_count,
@@ -285,6 +286,7 @@ fn item_to_list_value(
         (F::Studios, &["Studios"][..]),
         (F::Taglines, &["Taglines"][..]),
         (F::Tags, &["Tags"][..]),
+        (F::Trickplay, &["Trickplay"][..]),
     ] {
         if !includes(field) {
             for name in names {
@@ -2810,6 +2812,43 @@ async fn rank_item_sources(
     .await;
 }
 
+/// Jellyfin's `Trickplay` field: the sources of `item` that get seek
+/// previews. `media.sources` are the rows they were built from.
+fn seek_preview_manifest(
+    ctx: &crate::AppContext,
+    media: &db::Media,
+    item: &api::BaseItemDto,
+) -> Option<seek_previews::Manifest> {
+    let manifest: seek_previews::Manifest = item
+        .media_sources
+        .as_ref()?
+        .iter()
+        .zip(
+            media
+                .sources
+                .as_ref()?,
+        )
+        .filter_map(|(source, row)| {
+            if !seek_previews::supports(ctx, row) {
+                return None;
+            }
+            let entry = seek_previews::manifest_entry(
+                source
+                    .run_time_ticks
+                    .or(item.run_time_ticks),
+            )?;
+            Some((
+                source
+                    .id
+                    .simple()
+                    .to_string(),
+                entry,
+            ))
+        })
+        .collect();
+    (!manifest.is_empty()).then_some(manifest)
+}
+
 /// The item as `user` sees it (user data, policy, preferences), with its
 /// sources ranked for the calling `device`.
 pub async fn item_for_user(
@@ -3606,6 +3645,24 @@ pub async fn item_for_user(
         base_item.id = version;
     }
 
+    // Seek previews go by the ids clients get, so after the last id is set.
+    if !matches!(media.kind, db::MediaKind::Movie | db::MediaKind::Episode) {
+        // Only films and episodes get them.
+    } else if want_streams {
+        base_item.trickplay = seek_preview_manifest(&state.ctx, &media, &base_item);
+    } else {
+        // Jellyfin Web's detail page asks without the sources first (see
+        // `web_patches`), and plays what it got then.
+        seek_previews::announce_title(
+            &state
+                .ctx
+                .db,
+            media.id,
+            &mut base_item,
+        )
+        .await;
+    }
+
     // An app deletes a subtitle by an index of the item or source it was
     // shown. Those differ per source, so each is kept under its own final id,
     // the item's (its first source's) last. Empty lists replace stale ones.
@@ -3770,6 +3827,17 @@ pub async fn item_for_user(
         base_item.location_type = api::LocationType::Virtual;
         base_item.path = None;
         base_item.can_download = Some(false);
+    }
+
+    if let Some(remux) = base_item
+        .remux
+        .as_mut()
+    {
+        remux.ratings = media
+            .external_ratings
+            .as_ref()
+            .map(|r| r.by_source())
+            .filter(|r| !r.is_empty());
     }
 
     apply_permissions(&mut base_item, user);
@@ -3985,8 +4053,7 @@ fn media_to_virtual_folder(m: db::Media) -> api::VirtualFolderInfo {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct VirtualFolderRequest {
     name: String,
     collection_type: Option<String>,
@@ -4039,8 +4106,7 @@ pub async fn create_virtual_folder(
     Ok(Json(media_to_virtual_folder(media)))
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 pub struct UpdateVirtualFolderRequest {
     id: uuid::Uuid,
     name: String,
@@ -4786,8 +4852,7 @@ async fn set_tags(db: &SqlitePool, id: Uuid, tags: &[String]) -> anyhow::Result<
     Ok(())
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "PascalCase")]
+#[dto(required)]
 struct UpdateItemPerson {
     id: Option<Uuid>,
     name: String,
@@ -4796,8 +4861,7 @@ struct UpdateItemPerson {
     role: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct UpdateItemRequest {
     name: Option<String>,
     overview: Option<String>,
@@ -5222,8 +5286,7 @@ pub async fn update_item_content_type(
 /// each time the row is.
 const MAX_LATEST_SHUFFLE: i64 = 500;
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[dto]
 pub struct PatchItemRequest {
     name: Option<String>,
     collection_type: Option<String>,
@@ -10462,6 +10525,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
             created_at: now,
             updated_at: now,
@@ -13011,6 +13075,108 @@ mod tests {
         }
     }
 
+    /// A single item has each source's score, by its own address or as the one
+    /// id of a list; a list of several doesn't, whatever `Fields` it asks. A
+    /// score with 0 votes is left out.
+    #[tokio::test]
+    async fn a_single_item_has_each_sources_rating() {
+        let (server, guard, token) = authenticated_server().await;
+        let auth = auth_header_with_token(&token);
+        let db = &guard
+            .0
+            .db;
+        let source =
+            |source: &str, value: f64, votes: Option<u32>| db::RemuxDbRatingSource {
+                source: source.into(),
+                value,
+                votes,
+            };
+        let rated = |sources: Vec<db::RemuxDbRatingSource>, tmdb_votes: u32| {
+            Some(db::ExternalRatings {
+                tmdb: Some(db::Rating {
+                    score: 7.4,
+                    vote_count: Some(tmdb_votes),
+                }),
+                remuxdb: Some(db::RemuxDbRatings {
+                    sources,
+                    ..Default::default()
+                }),
+            })
+        };
+        let mut movies = Vec::new();
+        for (title, imdb, ratings) in [
+            (
+                "Rated",
+                "tt9000021",
+                rated(
+                    vec![
+                        source("imdb", 7.5, Some(1_006_275)),
+                        source("metacritic", 73.0, None),
+                        source("trakt", 0.0, Some(0)),
+                    ],
+                    812,
+                ),
+            ),
+            (
+                "Unrated",
+                "tt9000022",
+                rated(vec![source("tmdb", 0.0, Some(0))], 0),
+            ),
+        ] {
+            let mut movie = insert_media(db, title, db::MediaKind::Movie, imdb).await;
+            movie.external_ratings = ratings;
+            movie
+                .save(db)
+                .await
+                .unwrap();
+            movies.push(movie.id);
+        }
+        let get = |path: String| {
+            let request = server
+                .get(&path)
+                .add_header(
+                    http::header::AUTHORIZATION,
+                    HeaderValue::from_str(&auth).unwrap(),
+                );
+            async move {
+                request
+                    .await
+                    .json::<serde_json::Value>()
+            }
+        };
+        let [first, second] = movies[..] else {
+            unreachable!()
+        };
+        let expected = serde_json::json!([
+            { "Source": "imdb", "Value": 7.5, "Votes": 1_006_275 },
+            { "Source": "metacritic", "Value": 73.0 },
+            // RemuxDB has none from TMDB, so TMDB's own.
+            { "Source": "tmdb", "Value": 7.4, "Votes": 812 },
+        ]);
+
+        let single = get(format!("/items/{first}?RemuxSkipSources=true")).await;
+        assert_eq!(single["Remux"]["Ratings"], expected);
+        let by_id = get(format!("/items?Ids={first}&Fields=Overview")).await;
+        assert_eq!(by_id["Items"][0]["Remux"]["Ratings"], expected);
+
+        let unrated = get(format!("/items/{second}?RemuxSkipSources=true")).await;
+        assert_eq!(unrated["Name"], "Unrated");
+        assert!(unrated["Remux"]["Ratings"].is_null(), "{unrated}");
+
+        let list =
+            get(format!("/items?Ids={first},{second}&Fields=ExternalUrls")).await;
+        let items = list["Items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(
+            items
+                .iter()
+                .all(|i| i["Remux"]["Ratings"].is_null()),
+            "{list}"
+        );
+    }
+
     async fn set_policy_filter(db: &sqlx::SqlitePool, filter: CollectionFilter) {
         let mut user = db::User::get_by_username(db, "test")
             .await
@@ -13573,6 +13739,7 @@ mod tests {
             http_redirect_stream: false,
             subtitle_extraction: false,
             probe_on_scan: false,
+            seek_previews: false,
             service_filter: vec![],
         };
         let catalog_id = uuid::Uuid::new_v5(&addon.id, b"trending");
@@ -13882,6 +14049,7 @@ mod remote_search_date_tests {
                 http_redirect_stream: false,
                 subtitle_extraction: false,
                 probe_on_scan: false,
+                seek_previews: false,
                 service_filter: vec![],
             },
             caps: AddonCapabilities {

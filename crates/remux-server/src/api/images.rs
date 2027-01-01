@@ -6,8 +6,7 @@ use axum::{
 };
 use axum_extra::extract::Query;
 use chrono::Datelike;
-use remux_macros::{delete, get, post, query};
-use serde::Deserialize;
+use remux_macros::{delete, dto, get, post, query};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -28,12 +27,15 @@ static IMAGE_CLIENT: std::sync::LazyLock<reqwest::Client> =
             .expect("failed to build image proxy client")
     });
 
-/// Fetch an upstream URL, returning (bytes, content_type).
+/// Fetch an upstream URL, returning (bytes, content_type). A TMDB logo
+/// stored as an SVG, by any add-on, is fetched as TMDB's PNG of it: some
+/// clients (tvOS) cannot draw an SVG.
 async fn fetch_upstream(url: &str) -> anyhow::Result<(Vec<u8>, String)> {
+    let url = crate::addons::tmdb::tmdb_bitmap_url(url);
     let resp = remux_utils::retry! {
         attempts: 3,
         delay: 500,
-        { IMAGE_CLIENT.get(url).send().await }
+        { IMAGE_CLIENT.get(url.as_ref()).send().await }
     }
     .map_err(|e| anyhow::anyhow!("image fetch failed: {e}"))?;
     let status = resp.status();
@@ -598,17 +600,13 @@ pub async fn get_item_image_infos(
     _session: auth::AuthSession,
     Path(id): Path<Uuid>,
 ) -> Result<impl IntoResponse> {
-    #[derive(serde::Serialize)]
-    #[serde(rename_all = "PascalCase")]
+    #[dto]
     struct ImageInfo {
         image_type: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         image_index: Option<i64>,
         image_tag: String,
         path: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
         width: Option<i64>,
-        #[serde(skip_serializing_if = "Option::is_none")]
         height: Option<i64>,
         size: u64,
     }
@@ -1041,8 +1039,7 @@ pub async fn delete_item_image_indexed(
     delete_item_image_for(state, session, id, parse_image_kind(&image_type), q).await
 }
 
-#[derive(::schemars::JsonSchema, Deserialize)]
-#[serde(rename_all = "PascalCase")]
+#[query]
 pub struct RemoteImageDownloadQuery {
     #[serde(rename = "Type")]
     pub image_type: String,
