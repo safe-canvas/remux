@@ -1457,6 +1457,18 @@ async fn series_seasons(
     Ok(series)
 }
 
+/// Whether nobody translated the episode into the language it was asked in:
+/// it has no overview, and its name is a placeholder ("Folge 26").
+fn untranslated(episode: &sdks::tmdb::Episode) -> bool {
+    episode
+        .overview
+        .as_deref()
+        .is_none_or(|o| {
+            o.trim()
+                .is_empty()
+        })
+}
+
 /// A season in the metadata language. TMDB answers an episode nobody
 /// translated with a made-up name ("Folge 26") and an empty overview, so an
 /// episode without an overview takes its name and overview from TMDB's
@@ -1488,14 +1500,6 @@ async fn localized_season(
         .as_deref()
         .is_some_and(|l| !l.is_empty());
     let localized = season(language).await?;
-    let untranslated = |e: &sdks::tmdb::Episode| {
-        e.overview
-            .as_deref()
-            .is_none_or(|o| {
-                o.trim()
-                    .is_empty()
-            })
-    };
     if !has_language
         || !localized
             .episodes
@@ -1541,8 +1545,8 @@ async fn localized_season(
 /// A movie or series overview in the metadata language. When nobody
 /// translated it, TMDB answers with an empty overview, so it falls back to the
 /// same language written for another country (`pt-PT` for `pt-BR`), then to
-/// English, as an episode does (see `localized_season`), then to the original
-/// language.
+/// the language's other code (`no` for `nb`), then to English, as an episode
+/// does (see `localized_season`), then to the original language.
 fn overview_or_fallback(
     overview: Option<String>,
     metadata_language: Option<&str>,
@@ -1555,13 +1559,23 @@ fn overview_or_fallback(
                 .next()
         })
         .unwrap_or("en");
+    let other_code = language
+        .parse::<MetadataLanguage>()
+        .ok()
+        .and_then(|l| l.other_code());
     overview
         .and_then(|o| db::NonEmptyString::try_new(o).ok())
         .or_else(|| {
             let translations = translations?;
-            [language, "en", original_language]
-                .into_iter()
-                .find_map(|l| translations.overview(l))
+            [
+                Some(language),
+                other_code,
+                Some("en"),
+                Some(original_language),
+            ]
+            .into_iter()
+            .flatten()
+            .find_map(|l| translations.overview(l))
         })
 }
 
@@ -2813,14 +2827,20 @@ async fn fetch_tmdb_meta(
                         .iter()
                         .find(|e| e.episode_number == e_n)
                     {
+                        // As in `localized_season`, no overview means nobody
+                        // translated it and the name is a placeholder. Empty
+                        // rather than missing, so one stored earlier goes.
+                        let title = if untranslated(ep) {
+                            String::new()
+                        } else {
+                            ep.name
+                                .clone()
+                        };
                         patch
                             .translations
                             .push(db::TranslatedText {
                                 language: lang.clone(),
-                                title: Some(
-                                    ep.name
-                                        .clone(),
-                                ),
+                                title: Some(title),
                                 description: ep
                                     .overview
                                     .clone(),
@@ -4627,6 +4647,23 @@ mod tests {
         })
     }
 
+    #[test]
+    fn an_overview_is_read_under_the_languages_other_code_before_english() {
+        let translations: sdks::tmdb::Translations =
+            serde_json::from_value(serde_json::json!({ "translations": [
+                { "iso_639_1": "en", "iso_3166_1": "US", "data": { "overview": "English" } },
+                { "iso_639_1": "no", "iso_3166_1": "NO", "data": { "overview": "Norsk" } }
+            ] }))
+            .unwrap();
+        let overview = |language| {
+            overview_or_fallback(None, Some(language), "en", Some(&translations))
+                .map(|o| o.to_string())
+        };
+        assert_eq!(overview("nb").as_deref(), Some("Norsk"));
+        assert_eq!(overview("nb-NO").as_deref(), Some("Norsk"));
+        assert_eq!(overview("nn").as_deref(), Some("English"));
+    }
+
     /// An episode without an overview in the metadata language takes its name
     /// and overview from TMDB's default-language answer, also when that has no
     /// overview either. A translated one keeps its own.
@@ -4690,6 +4727,66 @@ mod tests {
             ]
         );
         default.assert_hits(1);
+    }
+
+    /// In a language nobody translated an episode into, TMDB answers "Folge 2"
+    /// and no overview. A reader of that language keeps the server-language
+    /// name, also where an earlier refresh stored the placeholder.
+    #[tokio::test]
+    async fn a_placeholder_episode_name_is_no_translation() {
+        let tmdb = httpmock::MockServer::start();
+        for (language, episodes) in [
+            (
+                "en",
+                [
+                    (1, "The Beginning", "It begins."),
+                    (2, "The Promise", "She wakes up."),
+                ],
+            ),
+            ("de", [(1, "Der Anfang", "Es beginnt."), (2, "Folge 2", "")]),
+        ] {
+            tmdb.mock(|when, then| {
+                when.path("/tv/900501/season/1")
+                    .query_param("language", language);
+                then.status(200)
+                    .json_body(season_json(&episodes));
+            });
+        }
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "de").await;
+        let series = db::Media {
+            id: Uuid::new_v4(),
+            title: "Show".into(),
+            kind: db::MediaKind::Series,
+            external_ids: db::ExternalIds {
+                tmdb: Some(900501),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut names = Vec::new();
+        for number in 1..=2 {
+            let episode = db::Media {
+                kind: db::MediaKind::Episode,
+                idx: Some(number),
+                parent_idx: Some(1),
+                grandparent: Some(Arc::new(series.clone())),
+                ..Default::default()
+            };
+            let patch = TmdbAddon
+                .meta_fetch(&episode, ctx, &Default::default())
+                .await
+                .unwrap()
+                .expect("episode patch");
+            names.push(
+                patch.translations[0]
+                    .title
+                    .clone()
+                    .unwrap(),
+            );
+        }
+        assert_eq!(names, ["Der Anfang", ""]);
     }
 
     /// The default-language answer is asked only when it can help: never
@@ -4913,6 +5010,32 @@ mod tests {
             vec![("es".to_string(), Some("Animación".to_string()), None)],
             "genre row keeps its identity and gains a translated name"
         );
+    }
+
+    /// TMDB has no genre names in Croatian and sends `null`. The list is still
+    /// kept, so a refresh asks for it once rather than once per film.
+    #[tokio::test]
+    async fn a_genre_list_without_names_is_asked_for_once() {
+        let tmdb = httpmock::MockServer::start();
+        mock_spirited_away(&tmdb);
+        let list = tmdb.mock(|when, then| {
+            when.path("/genre/movie/list")
+                .query_param("language", "hr");
+            then.status(200)
+                .json_body(serde_json::json!({
+                    "genres": [{ "id": 16, "name": null }]
+                }));
+        });
+        let guard = ctx_with_tmdb(&tmdb).await;
+        let ctx = &guard.0;
+        set_user_language(ctx, "hr").await;
+
+        refresh_spirited_away(ctx).await;
+        refresh_spirited_away(ctx).await;
+
+        list.assert_hits(1);
+        let genre_id = common::stable_media_uuid(&db::MediaKind::Genre, "animation");
+        assert_eq!(stored_translations(ctx, genre_id).await, vec![]);
     }
 
     /// Languages stored for Spirited Away after a full refresh during which

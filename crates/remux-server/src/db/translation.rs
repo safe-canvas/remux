@@ -38,7 +38,8 @@ pub struct TranslatedText {
 }
 
 /// Languages to fetch and keep translations for: every language a user has
-/// chosen, minus the server default (stored on the media row itself).
+/// chosen, and its other code, minus the server default (stored on the media
+/// row itself).
 pub async fn active_metadata_languages(
     db: &SqlitePool,
     server_default: Option<&str>,
@@ -59,6 +60,15 @@ pub async fn active_metadata_languages(
         .filter_map(|l| {
             l.parse::<MetadataLanguage>()
                 .ok()
+        })
+        .flat_map(|l| {
+            let other = l
+                .other_code()
+                .and_then(|code| {
+                    code.parse()
+                        .ok()
+                });
+            std::iter::once(l).chain(other)
         })
         .filter(|l| {
             !server_default
@@ -189,7 +199,9 @@ impl MediaTranslation {
     /// Upsert provider text, and Primary images through
     /// [`MediaImage::upsert_translated`]. Name and Overview locked on the
     /// media row lock them in every language, an admin's text in a manual
-    /// row is kept, and item-locked or missing media are skipped.
+    /// row is kept, and item-locked or missing media are skipped. A missing
+    /// title (`None`) leaves the stored one; an empty one says the provider
+    /// has none, which removes one it gave before.
     pub async fn upsert_provider(
         db: &SqlitePool,
         rows: &[(Uuid, TranslatedText)],
@@ -209,6 +221,25 @@ impl MediaTranslation {
                 row.description
                     .as_deref(),
             );
+            if row
+                .title
+                .is_some()
+                && title.is_none()
+            {
+                sqlx::query(
+                    "UPDATE media_translations SET title = NULL, updated_at = CURRENT_TIMESTAMP \
+                     WHERE media_id = ? AND language = ? AND source = 'provider' AND title IS NOT NULL \
+                       AND EXISTS (SELECT 1 FROM media m WHERE m.id = media_translations.media_id AND NOT m.is_locked \
+                         AND NOT EXISTS (SELECT 1 FROM json_each(COALESCE(m.locked_fields, '[]')) WHERE value = 'Name'))",
+                )
+                .bind(media_id)
+                .bind(
+                    row.language
+                        .as_str(),
+                )
+                .execute(&mut *tx)
+                .await?;
+            }
             if title.is_none() && description.is_none() {
                 continue;
             }
@@ -504,8 +535,9 @@ pub fn display_title_sql(alias: &str, language: &MetadataLanguage) -> String {
     format!(
         "COALESCE((SELECT mt.title FROM media_translations mt \
           WHERE mt.media_id = {alias}.id AND mt.language IN ({}) AND mt.title <> '' \
-          ORDER BY length(mt.language) DESC LIMIT 1), {alias}.title)",
-        language_list_sql(language)
+          ORDER BY length(mt.language) DESC, mt.language <> '{}' LIMIT 1), {alias}.title)",
+        language_list_sql(language),
+        language.base()
     )
 }
 
@@ -750,6 +782,7 @@ mod tests {
             path: "https://img/es.jpg".into(),
             width: None,
             height: None,
+            ..Default::default()
         };
         Translations {
             primary: [(m.id, translated.clone())].into(),
@@ -1027,7 +1060,7 @@ mod tests {
             .unwrap();
         assert_eq!(es.path, "https://img/es.jpg");
         assert_eq!(
-            MediaImage::get_by_id(&db, &es.id)
+            MediaImage::get_by_tag(&db, es.id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -1301,6 +1334,78 @@ mod tests {
         );
         assert_eq!(t.description, None, "unchanged fallback text isn't copied");
         assert_eq!(t.source, TranslationSource::Manual);
+    }
+
+    /// An empty title from the provider removes the one it gave before, but
+    /// not an admin's, nor one on an item whose name or whole row is locked.
+    #[tokio::test]
+    async fn an_empty_provider_title_drops_only_the_providers_own() {
+        let db = test_db().await;
+        let es = lang("es");
+        let refresh = |title: Option<&str>| TranslatedText {
+            language: es.clone(),
+            title: title.map(str::to_string),
+            description: Some("Texto".into()),
+            primary_image: None,
+        };
+        let open = insert_movie(&db, "Open").await;
+        let edited = insert_movie(&db, "Edited").await;
+        let name_locked = insert_movie(&db, "Name locked").await;
+        let locked = insert_movie(&db, "Locked").await;
+        let all = [&open, &edited, &name_locked, &locked];
+        let upsert = |title: Option<&str>| {
+            let rows: Vec<_> = all
+                .iter()
+                .map(|m| (m.id, refresh(title)))
+                .collect();
+            let db = &db;
+            async move {
+                MediaTranslation::upsert_provider(db, &rows)
+                    .await
+                    .unwrap()
+            }
+        };
+        upsert(Some("Episodio 1")).await;
+        MediaTranslation::set_manual(&db, edited.id, &es, Some("Piloto"), None)
+            .await
+            .unwrap();
+        for (set, id) in [
+            ("locked_fields = '[\"Name\"]'", name_locked.id),
+            ("is_locked = 1", locked.id),
+        ] {
+            sqlx::query(&format!("UPDATE media SET {set} WHERE id = ?"))
+                .bind(id)
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+
+        let stored_name = Some("Episodio 1");
+        for (title, left) in [(None, stored_name), (Some(""), None)] {
+            upsert(title).await;
+            for (m, expected) in [
+                (&open, left),
+                (&edited, Some("Piloto")),
+                (&name_locked, stored_name),
+                (&locked, stored_name),
+            ] {
+                let t = stored(&db, m.id, "es")
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    t.title
+                        .as_deref(),
+                    expected,
+                    "{} after {title:?}",
+                    m.title
+                );
+                assert_eq!(
+                    t.description
+                        .as_deref(),
+                    Some("Texto")
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1801,5 +1906,80 @@ mod tests {
             .map(|l| l.to_string())
             .collect();
         assert_eq!(active, vec!["es", "es-es"]);
+    }
+
+    /// TMDB files most Norwegian text under `no`: a reader of `nb` gets each
+    /// field from `nb` first, then from there.
+    #[tokio::test]
+    async fn a_language_with_two_codes_is_read_under_both() {
+        let db = test_db().await;
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, configuration) \
+             VALUES ('u', 'u', '', '{\"remux\":{\"metadata_language\":\"nb\"}}')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        for (server_default, expected) in
+            [(Some("en"), vec!["nb", "no"]), (Some("no"), vec!["nb"])]
+        {
+            let active: Vec<String> = active_metadata_languages(&db, server_default)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|l| l.to_string())
+                .collect();
+            assert_eq!(active, expected, "server default {server_default:?}");
+        }
+
+        let text = |tag: &str, title: &str, description: &str| TranslatedText {
+            language: lang(tag),
+            title: Some(title.into()),
+            description: Some(description.into()),
+            primary_image: None,
+        };
+        let both = insert_movie(&db, "Both").await;
+        let one = insert_movie(&db, "One").await;
+        MediaTranslation::upsert_provider(
+            &db,
+            &[
+                (both.id, text("no", "no title", "no text")),
+                (both.id, text("nb", "nb title", "")),
+                (one.id, text("no", "no title", "no text")),
+            ],
+        )
+        .await
+        .unwrap();
+        for tag in ["nb", "nb-no"] {
+            let reader = lang(tag);
+            let found =
+                MediaTranslation::get_for_media_ids(&db, &[both.id, one.id], &reader)
+                    .await
+                    .unwrap();
+            for (m, title) in [(&both, "nb title"), (&one, "no title")] {
+                assert_eq!(
+                    found[&m.id]
+                        .title
+                        .as_deref(),
+                    Some(title)
+                );
+                assert_eq!(
+                    found[&m.id]
+                        .description
+                        .as_deref(),
+                    Some("no text")
+                );
+                // Lists sort and search by the same title.
+                let shown: String = sqlx::query_scalar(&format!(
+                    "SELECT {} FROM media m WHERE m.id = ?",
+                    display_title_sql("m", &reader)
+                ))
+                .bind(m.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert_eq!(shown, title, "{tag}");
+            }
+        }
     }
 }

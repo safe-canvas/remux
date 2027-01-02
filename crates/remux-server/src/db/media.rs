@@ -2152,6 +2152,11 @@ pub struct Media {
     #[sqlx(skip)]
     #[serde(skip)]
     pub group_id: Option<Uuid>,
+    /// With `group_id`: the entry is a group's edition ("4K · Extended
+    /// Edition"), listed below the groups themselves.
+    #[sqlx(skip)]
+    #[serde(skip)]
+    pub is_edition: bool,
     #[sqlx(skip)]
     pub seasons: Option<Vec<Media>>,
     #[sqlx(skip)]
@@ -2952,6 +2957,7 @@ impl Media {
                 path: url,
                 width: None,
                 height: None,
+                ..Default::default()
             });
         }
     }
@@ -3458,6 +3464,41 @@ impl Media {
         Ok(())
     }
 
+    /// Give songs that are in the library already the title, track and disc number of
+    /// `tracks`. Everything else, and a title that a user locked, stays. Returns how
+    /// many songs changed.
+    pub async fn update_track_names(
+        db: &sqlx::SqlitePool,
+        tracks: &[Self],
+    ) -> Result<u64> {
+        const TITLE: &str = "CASE WHEN EXISTS (SELECT 1 FROM json_each(COALESCE(media.locked_fields, '[]')) WHERE value = 'Name') \
+             THEN media.title ELSE v.column2 END";
+        let mut changed = 0;
+        // 4 bind params a row.
+        for chunk in tracks.chunks(SQLITE_VAR_LIMIT / 4) {
+            let mut qb = sqlx::QueryBuilder::new(format!(
+                "UPDATE media SET title = {TITLE}, idx = v.column3, parent_idx = v.column4, \
+                 updated_at = CURRENT_TIMESTAMP FROM (",
+            ));
+            qb.push_values(chunk, |mut b, track| {
+                b.push_bind(track.id)
+                    .push_bind(&track.title)
+                    .push_bind(track.idx)
+                    .push_bind(track.parent_idx);
+            });
+            qb.push(format!(
+                ") AS v WHERE media.id = v.column1 AND NOT media.is_locked \
+                 AND (media.title, media.idx, media.parent_idx) IS NOT ({TITLE}, v.column3, v.column4)",
+            ));
+            changed += qb
+                .build()
+                .execute(db)
+                .await?
+                .rows_affected();
+        }
+        Ok(changed)
+    }
+
     pub async fn upsert(db: &sqlx::SqlitePool, items: &[Self]) -> Result<()> {
         if items.is_empty() {
             return Ok(());
@@ -3728,7 +3769,8 @@ impl Media {
                     " ON CONFLICT (media_id, image_type, image_index) WHERE language IS NULL \
                      DO UPDATE SET \
                        id = excluded.id, path = excluded.path, \
-                       width = excluded.width, height = excluded.height \
+                       width = excluded.width, height = excluded.height, \
+                       valid_days = NULL \
                      WHERE media_images.path LIKE 'http%' \
                        AND media_images.path <> excluded.path",
                 );
@@ -5034,8 +5076,11 @@ impl Media {
                 .await?;
             }
         }
-        // A film's cut is a stream group without a row of its own.
-        Ok(row.or_else(|| super::stream_group::cut_group(id)))
+        match row {
+            Some(row) => Ok(Some(row)),
+            // A group's edition has no row of its own.
+            None => super::StreamGroup::edition_media(db, id).await,
+        }
     }
 
     pub async fn get_ancestors(db: &SqlitePool, id: &Uuid) -> Result<Vec<Self>> {
@@ -5189,6 +5234,33 @@ impl Media {
                 .await?
                 .records,
             );
+        }
+        Ok(out)
+    }
+
+    /// [`Self::get_by_ids`] as `user` sees them: with their watched state, and
+    /// without the titles their policy hides.
+    pub async fn get_by_ids_for(
+        db: &SqlitePool,
+        ids: &[Uuid],
+        user: &super::User,
+    ) -> Result<Vec<Self>> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(SQLITE_VAR_LIMIT) {
+            let mut records = Self::get_by_filter(
+                db,
+                &MediaFilter {
+                    id: Some(chunk.to_vec()),
+                    user_id: Some(user.id),
+                    include_user_state: true,
+                    ..Default::default()
+                },
+            )
+            .await?
+            .records;
+            let hidden = Self::hidden_by_policy(db, user, &records).await?;
+            records.retain(|m| !hidden.contains(&m.id));
+            out.extend(records);
         }
         Ok(out)
     }
@@ -24646,6 +24718,7 @@ mod trailer_tests {
                 path: "https://img.example/poster.jpg".into(),
                 width: None,
                 height: None,
+                ..Default::default()
             });
         item.translations = vec![crate::db::TranslatedText {
             language: "es"
@@ -25075,6 +25148,7 @@ mod collection_cover_tag_tests {
         )
         .image_tags
         .and_then(|tags| tags.primary)
+        .inspect(|tag| assert!(Uuid::parse_str(tag).is_ok(), "{tag}"))
     }
 
     /// Back-date `updated_at`, so a touch within the same second still
